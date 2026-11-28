@@ -1,0 +1,25 @@
+[build-system]
+requires = ["uv_build>=0.11.0,<0.12.0"]
+build-backend = "uv_build"
+
+[project]
+name = "scan"
+version = "0.1.0"
+description = "PaddleOCR-VL-1.6 PDF scanning client and standalone book quality judgment pipeline"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "pymupdf>=2.2",
+    "requests>=2.34.2",
+]
+
+[project.scripts]
+book-quality = "book_quality.cli:main"
+
+[tool.uv.build-backend]
+module-name = "book_quality"
+module-root = "src"
+
+[[tool.uv.index]]
+url = "https://pypi.org/simple"
+default = true
