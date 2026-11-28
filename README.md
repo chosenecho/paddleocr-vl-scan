@@ -4,6 +4,8 @@
 
 > 状态：个人工具，持续维护中；支持 Windows / Linux / macOS，需 Python >= 3.12、[`uv`](https://docs.astral.sh/uv/) 与 `ssh`，从源码运行（无 PyPI 包），[MIT License](LICENSE)。
 
+本轮运行恢复与暂存协议已实现，本地回归验证通过：包含 `scan_core`、内容与配置指纹、运行租约、可恢复发布和 v2 暂存。真实 GPU、SSH 上传及吞吐仍待环境联调，覆盖范围见 [实施记录](docs/design-improvement-plan.md)。
+
 ## 与 `batch_runner.py` 的区别
 
 [`paddleocr-vl-deploy`](https://github.com/chosenecho/paddleocr-vl-deploy) 自带单机脚本 `deploy/batch_runner.py`，适合直接在单台 GPU 机器上跑文件。需要以下能力时用本仓库：
@@ -26,6 +28,8 @@ git clone https://github.com/chosenecho/paddleocr-vl-scan.git
 cd paddleocr-vl-scan
 uv sync
 
+# 直接依赖：PyMuPDF、requests、NumPy；同时安装 book_quality 与 scan_core
+
 # 将远程 GPU 节点映射到本地 8080（多节点可再映射 8081）
 ssh -C -N -L 127.0.0.1:8080:127.0.0.1:8080 -o ExitOnForwardFailure=yes -o ServerAliveInterval=20 <ocr-node-1>
 
@@ -44,11 +48,11 @@ uv run python main.py ./source_books/demo.pdf \
   --batch-pages 8
 ```
 
-正常输出示例：
+输出示意（健康检查字段按服务端版本变化，预览目录由本次运行生成）：
 
 ```text
 [健康检查] http://127.0.0.1:8080 -> {"status": "ok", "pipeline_version": "v1.6", "vlm_backend": "fastdeploy-server", "vlm_ok": true, "gpu_workers": 6, ...}
-[完成] demo.pdf | 合并 20 页 | 资源 6 个 | 耗时 18.4s -> output/books/demo/document.md
+[完成] demo.pdf | 局部预览输出位于 output/books/demo/previews/<run_id>/attempts/<owner_token>/
 ```
 
 ### 3. 多节点批量扫描
@@ -84,17 +88,31 @@ uv run python main.py ./source_books \
 
 ## 输出结构
 
-单本模式输出到 `output/books/<书名>/`；启用 `--db` 批量模式时目录带数字前缀 `output/books/<book_id>_<书名>/`（`--delete-chunks-after-merge` 仅清理临时切分 PDF，不删 `zips/`）：
+单本模式根目录为 `output/books/<书名>/`；DB 批量模式带数字前缀 `output/books/<book_id>_<书名>/`。整书成功后发布根目录产物，每次所有者的过程文件隔离保存：
 
 ```text
 output/books/001_example_book/
-├── document.md                 # 整书合并 Markdown（图片路径已重写）
-├── pages/page_0001.md          # 逐页 Markdown（1-based 全局页码）
-├── imgs/part_01/               # 本地从原 PDF 裁剪的 RGB 插图
-├── zips/part_01_p0001-0096.zip # 分块缓存与单块 quality_report.json
-├── manifest.json               # 分块切分计划与断点状态
-└── report.json                 # 耗时、生效参数与边界/质量告警
+├── document.md                         # 最近成功发布的整书入口
+├── pages/page_0001.md                  # 1-based 全局页码
+├── imgs/part_01/                       # 本地 RGB 插图
+├── report.json                         # 已发布运行报告
+├── runs/<run_id>/attempts/<owner_token>/ # manifest、chunks、zips 和合并产物
+└── previews/<run_id>/attempts/<owner_token>/ # --pages 局部试跑
 ```
+
+分块缓存按来源内容、实际配置、计划与页码校验。同一运行接管时，只从旧 attempt 复制匹配的 `done` 缓存。`--delete-chunks-after-merge` 清理临时切分 PDF，保留分块 ZIP。发布和恢复由跨进程 `.publish.lock` 保护，带 owner 的 `.publish.json` 与 attempt 内备份支持中断恢复。合并后和根产物安装后、DB 完成前分别校验来源内容；逐页记录、书籍和运行完成状态在一个事务提交。提交后的清理或导出失败保留已完成结果。
+
+`--pages` 即使书籍已完成也执行预览；启用 DB 时仍认领书籍，避免与整书扫描竞争，但保留整书完成状态、根产物与暂存。`--force` 创建新运行。完成书籍只有来源内容和实际生效配置一致时才跳过；首次迁移保留历史完成产物并标为 `legacy_unverified`，提示用 `--force` 生成可核实的新结果。目录队列首次包含 done 以比较来源和实际配置；后续 watch 不反复 force 重扫已完成书。done 跳过时仍恢复发布日志并补做暂存清理。
+
+## 本地验证
+
+```bash
+uv run python -m unittest discover -s tests -v
+uv run python -m compileall -q main.py ocr_client.py preupload.py splitter.py db.py batch_quality.py src tests
+uv run python main.py ./source_books/demo.pdf --pages 1-5 --dry-run
+```
+
+本轮 77 项本地测试全部通过；安装、双内部包与 NumPy 导入、全源码语法检查、四个 CLI 帮助及真实 3 页 PDF 的 loopback fixture `--dry-run` 均通过，dry-run 未创建输出。标准库 `unittest` 使用临时数据库、fake/mock HTTP 和真实小 PDF，不依赖 GPU。真实 GPU、SSH 上传及吞吐仍待环境联调；正式迁移前先停止写入进程并备份数据库及索引，操作见 [数据库与恢复](docs/quality-and-db.md)。
 
 ## 文档
 

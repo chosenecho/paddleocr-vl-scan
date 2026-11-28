@@ -9,6 +9,7 @@ description = "PaddleOCR-VL-1.6 PDF scanning client and standalone book quality 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "numpy>=2.2",
     "pymupdf>=2.2",
     "requests>=2.34.2",
 ]
@@ -17,7 +18,7 @@ dependencies = [
 book-quality = "book_quality.cli:main"
 
 [tool.uv.build-backend]
-module-name = "book_quality"
+module-name = ["book_quality", "scan_core"]
 module-root = "src"
 
 [[tool.uv.index]]

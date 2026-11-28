@@ -455,12 +455,14 @@ name = "scan"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "numpy" },
     { name = "pymupdf" },
     { name = "requests" },
 ]
 
 [package.metadata]
 requires-dist = [
+    { name = "numpy", specifier = ">=2.2" },
     { name = "pymupdf", specifier = ">=2.2" },
     { name = "requests", specifier = ">=2.34.2" },
 ]

@@ -3,12 +3,13 @@ from __future__ import annotations
 import json
 import time
 from concurrent.futures import ProcessPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from book_quality.config import PipelineConfig
+from book_quality.config import PRECHECK_RULES_VERSION, PipelineConfig
+from scan_core.fingerprints import InputChangedError, config_fingerprint, file_fingerprint
 from book_quality.discovery import DiscoveredBook, discover_books, inspect_toc
 from book_quality.inspector import QualityInspectorClient
 from book_quality.local_inspector import evaluate_pdf_full_pages
@@ -92,6 +93,15 @@ def _print_book_result(
         )
 
 
+def precheck_policy_fingerprint(config: PipelineConfig) -> str:
+    """Cache only inspection semantics; worker count and report paths are irrelevant."""
+    return config_fingerprint({
+        "policy": asdict(config.policy),
+        "mode": config.inspection_mode,
+        "rulesVersion": PRECHECK_RULES_VERSION,
+    })
+
+
 def run_quality_pipeline(
     target: Path,
     config: PipelineConfig,
@@ -122,11 +132,24 @@ def run_quality_pipeline(
     # Stage 2: Incremental cache (mode-aware so full_page upgrades old api_sample records)
     required_mode = "full_page" if config.inspection_mode == "full_page" else None
     to_inspect: list[DiscoveredBook] = []
+    source_snapshots: dict[str, str] = {}
+    policy_fingerprint = precheck_policy_fingerprint(config)
     for book in pdf_books:
+        try:
+            source_snapshots[book.name] = file_fingerprint(book.path)
+        except (OSError, InputChangedError) as exc:
+            store.mark_input_changed(book.name)
+            store.upsert_pdf_error(book, f"{type(exc).__name__}: {exc}")
+            stats.errors += 1
+            continue
         cached_row = (
             None
             if config.force_recheck
-            else store.is_up_to_date(book.name, book.size_bytes, required_mode=required_mode)
+            else store.is_up_to_date(
+                book.name, book.size_bytes, required_mode=required_mode,
+                source_fingerprint=source_snapshots[book.name],
+                precheck_policy_fingerprint=policy_fingerprint,
+            )
         )
         if cached_row is not None:
             existing_path = Path(str(cached_row["file_path"] or ""))
@@ -163,7 +186,11 @@ def run_quality_pipeline(
                     book.toc_entries = toc_entries
                     book.toc_error = toc_err
                     decision = evaluate_quality_report(quality, policy=config.policy)
-                    store.upsert_pdf_result(book, quality, decision, elapsed_sec=elapsed)
+                    store.upsert_pdf_result(
+                        book, quality, decision, elapsed_sec=elapsed,
+                        source_fingerprint=source_snapshots[book.name],
+                        precheck_policy_fingerprint=policy_fingerprint,
+                    )
                     stats.checked_now += 1
                     _print_book_result(done_idx, len(to_inspect), book, quality, decision.tags, elapsed)
                 except Exception as exc:
@@ -190,7 +217,11 @@ def run_quality_pipeline(
                         book.toc_entries = toc_entries
                         book.toc_error = toc_err
                         decision = evaluate_quality_report(quality, policy=config.policy)
-                        store.upsert_pdf_result(book, quality, decision, elapsed_sec=elapsed)
+                        store.upsert_pdf_result(
+                            book, quality, decision, elapsed_sec=elapsed,
+                            source_fingerprint=source_snapshots[book.name],
+                            precheck_policy_fingerprint=policy_fingerprint,
+                        )
                         stats.checked_now += 1
                         _print_book_result(
                             done_idx, len(to_inspect), book, quality, decision.tags, elapsed
@@ -230,6 +261,8 @@ def run_quality_pipeline(
                     quality,
                     decision,
                     elapsed_sec=elapsed,
+                    source_fingerprint=source_snapshots[book.name],
+                    precheck_policy_fingerprint=policy_fingerprint,
                 )
                 stats.checked_now += 1
                 _print_book_result(i, len(to_inspect), book, quality, decision.tags, elapsed)

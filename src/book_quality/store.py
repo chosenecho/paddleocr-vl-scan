@@ -6,6 +6,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from scan_core.fingerprints import InputChangedError, file_fingerprint
+from scan_core.sqlite_db import connect, migrate_runtime_schema
+
 from book_quality.config import LOW_DPI_ISSUE_CODES, SEVERE_ISSUE_CODES, UNWARP_ISSUE_CODES
 from book_quality.discovery import DiscoveredBook
 from book_quality.page_ranges import format_page_ranges
@@ -227,12 +230,7 @@ class QualityStore:
 
     def connect(self) -> sqlite3.Connection:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(str(self.db_path), timeout=60.0)
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON;")
-        conn.execute("PRAGMA journal_mode = WAL;")
-        conn.execute("PRAGMA busy_timeout = 60000;")
-        return conn
+        return connect(self.db_path)
 
     def init_schema(self) -> None:
         conn = self.connect()
@@ -240,6 +238,7 @@ class QualityStore:
             conn.executescript(SCHEMA_SQL)
             self._migrate_schema(conn)
             conn.commit()
+            migrate_runtime_schema(conn)
         finally:
             conn.close()
 
@@ -308,33 +307,46 @@ class QualityStore:
         )
 
     def is_up_to_date(
-        self,
-        file_name: str,
-        file_size_bytes: int,
-        *,
+        self, file_name: str, file_size_bytes: int, *,
+        source_fingerprint: str | None = None,
+        precheck_policy_fingerprint: str | None = None,
         required_mode: str | None = None,
     ) -> sqlite3.Row | None:
-        """Return existing book row if already pre-checked with matching size (and optional mode)."""
+        """Only content- and policy-verified prechecks are reusable."""
         conn = self.connect()
         try:
-            if required_mode:
-                return conn.execute(
-                    """
-                    SELECT * FROM books
-                    WHERE file_name = ?
-                      AND file_size_bytes = ?
-                      AND pre_checked_at IS NOT NULL
-                      AND inspection_mode = ?
-                    """,
-                    (file_name, file_size_bytes, required_mode),
-                ).fetchone()
-            return conn.execute(
-                """
-                SELECT * FROM books
-                WHERE file_name = ? AND file_size_bytes = ? AND pre_checked_at IS NOT NULL
-                """,
-                (file_name, file_size_bytes),
-            ).fetchone()
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                row = conn.execute("SELECT * FROM books WHERE file_name = ?", (file_name,)).fetchone()
+                if row is None:
+                    return None
+                if source_fingerprint and row["source_fingerprint"] != source_fingerprint:
+                    conn.execute(
+                        "UPDATE books SET input_changed = 1 WHERE id = ? "
+                        "AND (active_run_id IS NOT NULL OR status = 'scanning')",
+                        (row["id"],),
+                    )
+                if not source_fingerprint or not precheck_policy_fingerprint:
+                    return None
+                if (row["source_fingerprint"] != source_fingerprint
+                    or row["precheck_policy_fingerprint"] != precheck_policy_fingerprint
+                    or row["file_size_bytes"] != file_size_bytes
+                    or not row["pre_checked_at"]
+                    or (required_mode and row["inspection_mode"] != required_mode)):
+                    return None
+                return row
+        finally:
+            conn.close()
+
+    def mark_input_changed(self, file_name: str) -> None:
+        conn = self.connect()
+        try:
+            with conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "UPDATE books SET input_changed = 1 WHERE file_name = ? "
+                    "AND (active_run_id IS NOT NULL OR status = 'scanning')", (file_name,),
+                )
         finally:
             conn.close()
 
@@ -362,7 +374,18 @@ class QualityStore:
         *,
         elapsed_sec: float | None = None,
         checked_at: str | None = None,
+        source_fingerprint: str | None = None,
+        precheck_policy_fingerprint: str | None = None,
     ) -> int:
+        if source_fingerprint is not None:
+            try:
+                current = file_fingerprint(book.path)
+            except (OSError, InputChangedError):
+                self.mark_input_changed(book.name)
+                raise
+            if current != source_fingerprint:
+                self.mark_input_changed(book.name)
+                raise InputChangedError(f"Source changed during precheck: {book.path}")
         conn = self.connect()
         now = _now_iso()
         pre_checked_at = checked_at or now
@@ -455,8 +478,9 @@ class QualityStore:
 
         try:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
-                    "SELECT id, status FROM books WHERE file_name = ?",
+                    "SELECT * FROM books WHERE file_name = ?",
                     (book.name,),
                 ).fetchone()
 
@@ -551,7 +575,12 @@ class QualityStore:
                 else:
                     book_id = int(existing["id"])
                     old_status = existing["status"]
-                    if old_status in ("pending", "review_needed", "failed"):
+                    active = bool(existing["active_run_id"]) or old_status == "scanning"
+                    source_changed = bool(source_fingerprint and existing["source_fingerprint"]
+                                          and existing["source_fingerprint"] != source_fingerprint)
+                    if active:
+                        new_status = old_status
+                    elif source_changed or old_status in ("pending", "review_needed", "failed"):
                         new_status = default_status
                     else:
                         new_status = old_status
@@ -575,7 +604,7 @@ class QualityStore:
                             is_flagged = ?, tags_json = ?, use_doc_orientation_classify = ?,
                             use_doc_unwarping = ?, min_pixels = ?, max_pixels = ?, visual_ocr_only = ?,
                             extra_ocr_payload_json = ?, effective_ocr_payload_json = ?, notes = ?,
-                            last_error = NULL, updated_at = ?
+                            last_error = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN last_error ELSE NULL END, updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -628,6 +657,13 @@ class QualityStore:
                         ),
                     )
 
+                conn.execute(
+                    "UPDATE books SET source_fingerprint = ?, precheck_policy_fingerprint = ?, "
+                    "input_changed = CASE WHEN (active_run_id IS NOT NULL OR status = 'scanning') "
+                    "AND (source_fingerprint IS NULL OR source_fingerprint != ?) THEN 1 ELSE input_changed END "
+                    "WHERE id = ?",
+                    (source_fingerprint, precheck_policy_fingerprint, source_fingerprint, book_id),
+                )
                 conn.execute("DELETE FROM book_precheck_issues WHERE book_id = ?", (book_id,))
                 if raw_issues:
                     conn.executemany(
@@ -674,6 +710,7 @@ class QualityStore:
         now = _now_iso()
         try:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     "SELECT id FROM books WHERE file_name = ?", (book.name,)
                 ).fetchone()
@@ -705,7 +742,8 @@ class QualityStore:
                         """
                         UPDATE books SET
                             file_path = ?, file_size_bytes = ?, file_size_mb = ?,
-                            status = 'failed', last_error = ?, is_flagged = 1, updated_at = ?
+                            status = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN status ELSE 'failed' END,
+                            last_error = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN last_error ELSE ? END, is_flagged = 1, updated_at = ?
                         WHERE id = ?
                         """,
                         (str(book.path), book.size_bytes, book.size_mb, error_msg, now, book_id),
@@ -727,6 +765,7 @@ class QualityStore:
         reason = book.skip_reason or "非 PDF 文件"
         try:
             with conn:
+                conn.execute("BEGIN IMMEDIATE")
                 existing = conn.execute(
                     "SELECT id FROM books WHERE file_name = ?", (book.name,)
                 ).fetchone()
@@ -763,7 +802,8 @@ class QualityStore:
                     """
                     UPDATE books SET
                         file_path = ?, file_ext = ?, file_size_bytes = ?, file_size_mb = ?,
-                        status = 'skipped', skip_reason = ?, notes = ?, updated_at = ?
+                        status = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN status ELSE 'skipped' END,
+                        skip_reason = ?, notes = ?, updated_at = ?
                     WHERE id = ?
                     """,
                     (
@@ -813,6 +853,7 @@ class QualityStore:
     ) -> dict[str, Any]:
         conn = self.connect()
         try:
+            conn.execute("BEGIN IMMEDIATE")
             row = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             if row is None:
                 raise ValueError(f"Book id={book_id} not found")
@@ -850,7 +891,8 @@ class QualityStore:
 
             now = _now_iso()
             new_notes = row["notes"] if notes is None else notes
-            new_status = row["status"] if status is None else status
+            active = bool(row["active_run_id"]) or row["status"] == "scanning"
+            new_status = row["status"] if status is None or active else status
             with conn:
                 conn.execute(
                     """

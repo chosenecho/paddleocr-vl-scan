@@ -20,12 +20,8 @@ from requests.adapters import HTTPAdapter
 
 from splitter import ChunkPlan, PYMUPDF_LOCK
 
-# User-mandated disabled OCR parameters (always forced to False)
-FORCED_DISABLED_OPTIONS: dict[str, bool] = {
-    "useChartRecognition": False,
-    "prettifyMarkdown": False,
-    "showFormulaNumber": False,
-}
+from scan_core.models import FORCED_DISABLED_OPTIONS
+from scan_core.rendering import compute_effective_dpi
 
 _DOC_MD_RE = re.compile(r"^doc_(\d+)\.md$")
 _IMG_REF_RE = re.compile(
@@ -1265,16 +1261,9 @@ class AutoDlOcrClient:
         min_long_edge: int = 1500,
     ) -> int:
         rect = page.rect
-        long_pt = max(rect.width, rect.height)
-        eff_dpi = float(target_dpi)
-        if long_pt > 0:
-            est_px = long_pt * eff_dpi / 72.0
-            if min_long_edge > 0 and est_px < min_long_edge:
-                eff_dpi = eff_dpi * (min_long_edge / est_px)
-                est_px = float(min_long_edge)
-            if max_long_edge > 0 and est_px > max_long_edge:
-                eff_dpi = eff_dpi * (max_long_edge / est_px)
-        return min(6000, max(12, int(round(eff_dpi))))
+        return compute_effective_dpi(
+            rect.width, rect.height, target_dpi, max_long_edge, min_long_edge
+        )
 
     def _render_batch_jpegs(
         self,
@@ -1403,6 +1392,8 @@ class AutoDlOcrClient:
         retries: int | None = None,
         page_count: int = 1,
         forced_endpoint: str | None = None,
+        inflight_sem: threading.Semaphore | None = None,
+        submit_stagger: Any | None = None,
     ) -> tuple[dict[str, Any], int, int]:
         base_attempts = max(1, int(retries if retries is not None else self.max_retries))
         attempts = (
@@ -1424,71 +1415,60 @@ class AutoDlOcrClient:
                 endpoint = self._acquire_endpoint(tried_urls)
             ep_tag = endpoint.rsplit("://", 1)[-1]
             ok = False
+            acquired: list[threading.Semaphore] = []
+            delay = 0.0
             try:
-                try:
-                    resp = self.session.post(
-                        f"{endpoint}/layout-parsing",
-                        data=payload_bytes,
-                        headers={"Content-Type": "application/json"},
-                        timeout=self.timeout,
-                    )
-                except requests.RequestException as exc:
-                    last_exc = exc
-                    tried_urls.add(endpoint)
-                    # Reset thread-local session in case of stale keep-alive socket
-                    self._local.session = None
-                    if attempt < attempts:
-                        failover = (not forced_endpoint) and len(tried_urls) < len(self.base_urls)
-                        delay = 0.0 if failover else min(30.0, self.retry_backoff * attempt)
-                        print(
-                            f"[retry {attempt}/{attempts}] {context}@{ep_tag} 网络异常: {exc}，"
-                            f"{'立即切换备用节点重试...' if failover else f'{delay:.0f}s 后重试...'}",
-                            flush=True,
-                        )
-                        if delay > 0:
-                            time.sleep(delay)
-                        continue
-                    raise ScanClientError(f"{context}@{ep_tag} failed after {attempt} attempts: {exc}") from exc
-
-                if resp.status_code in _TRANSIENT_HTTP_CODES and attempt < attempts:
-                    tried_urls.add(endpoint)
-                    failover = (not forced_endpoint) and len(tried_urls) < len(self.base_urls)
-                    delay = 0.0 if failover else min(30.0, self.retry_backoff * attempt * 1.5)
-                    print(
-                        f"[retry {attempt}/{attempts}] {context}@{ep_tag} HTTP {resp.status_code}，"
-                        f"{'立即切换备用节点重试...' if failover else f'{delay:.0f}s 后重试...'}",
-                        flush=True,
-                    )
-                    if delay > 0:
-                        time.sleep(delay)
-                    continue
-
+                # Reserve the selected node before the global slot: a saturated
+                # node must not consume global capacity while waiting for it.
+                node_sem = self._ep_sems.get(endpoint)
+                for sem in (node_sem, inflight_sem):
+                    if sem is not None and all(sem is not held for held in acquired):
+                        sem.acquire()
+                        acquired.append(sem)
+                if submit_stagger is not None:
+                    submit_stagger.wait_turn()
+                with self._stats_lock:
+                    self.stats["requests"] += 1
+                resp = self.session.post(
+                    f"{endpoint}/layout-parsing", data=payload_bytes,
+                    headers={"Content-Type": "application/json"}, timeout=self.timeout,
+                )
                 if not resp.ok:
-                    raise ScanClientError(
-                        f"{context}@{ep_tag} failed (HTTP {resp.status_code}): {resp.text[:400]}"
-                    )
-
+                    if resp.status_code not in _TRANSIENT_HTTP_CODES:
+                        raise ScanClientError(
+                            f"{context}@{ep_tag} failed (HTTP {resp.status_code}): {resp.text[:400]}"
+                        )
+                    raise requests.HTTPError(f"HTTP {resp.status_code}: {resp.text[:400]}")
                 data = resp.json()
                 if data.get("errorCode", 0) != 0:
-                    err_msg = data.get("errorMsg") or str(data)
-                    tried_urls.add(endpoint)
-                    if attempt < attempts:
-                        failover = (not forced_endpoint) and len(tried_urls) < len(self.base_urls)
-                        delay = 0.0 if failover else min(30.0, self.retry_backoff * attempt)
-                        print(
-                            f"[retry {attempt}/{attempts}] {context}@{ep_tag} errorCode={data.get('errorCode')} ({err_msg})，"
-                            f"{'立即切换备用节点重试...' if failover else f'{delay:.0f}s 后重试...'}",
-                            flush=True,
-                        )
-                        if delay > 0:
-                            time.sleep(delay)
-                        continue
-                    raise ScanClientError(f"{context}@{ep_tag} errorCode={data.get('errorCode')}: {err_msg}")
-
+                    raise requests.RequestException(
+                        f"errorCode={data.get('errorCode')}: {data.get('errorMsg') or data}"
+                    )
                 ok = True
                 return data, len(payload_bytes), len(resp.content)
+            except requests.RequestException as exc:
+                last_exc = exc
+                tried_urls.add(endpoint)
+                # Discard stale keep-alive connections, retaining per-thread sessions.
+                stale = getattr(self._local, "session", None)
+                self._local.session = None
+                if stale is not None:
+                    stale.close()
+                if attempt >= attempts:
+                    raise ScanClientError(
+                        f"{context}@{ep_tag} failed after {attempt} attempts: {exc}"
+                    ) from exc
+                failover = not forced_endpoint and len(tried_urls) < len(self.base_urls)
+                delay = 0.0 if failover else min(30.0, self.retry_backoff * attempt)
+                print(f"[retry {attempt}/{attempts}] {context}@{ep_tag}: {exc}; "
+                      f"retry in {delay:.1f}s", flush=True)
             finally:
+                for sem in reversed(acquired):
+                    sem.release()
                 self._release_endpoint(endpoint, ok=ok, page_count=page_count if ok else 0)
+            # Backoff and fallback never hold the failed attempt's quotas.
+            if delay:
+                time.sleep(delay)
 
         raise ScanClientError(f"{context} failed: {last_exc}")
 
@@ -1612,6 +1592,7 @@ class AutoDlOcrClient:
                         pdf_indices,
                         target_dpi=eff_dpi,
                         max_long_edge=eff_max_long,
+                        min_long_edge=1800 if need_hi_res else 1500,
                     )
                     upload_bin_bytes = sum(len(b) for b in jpegs)
                     req_body = {
@@ -1632,6 +1613,7 @@ class AutoDlOcrClient:
                     pdf_indices,
                     target_dpi=eff_dpi,
                     max_long_edge=eff_max_long,
+                    min_long_edge=1800 if need_hi_res else 1500,
                 )
                 upload_bin_bytes = sum(len(b) for b in jpegs)
                 req_body = {
@@ -1658,57 +1640,38 @@ class AutoDlOcrClient:
                     "returnMarkdownImages": batch_server_imgs,
                     "useDocOrientationClassify": use_orient,
                     "useDocUnwarping": use_unwarp,
-                    "useChartRecognition": False,
                     "useSealRecognition": False,
-                    "prettifyMarkdown": False,
-                    "showFormulaNumber": False,
                 }
             )
+            req_body.update(FORCED_DISABLED_OPTIONS)
             for k in _AUTODL_PASSTHROUGH_KEYS:
                 if k in payload and payload[k] is not None:
                     req_body[k] = payload[k]
 
             ctx = f"{label}#b{batch_idx + 1}/{len(batches)}(p{page_indices[0] + 1}-{page_indices[-1] + 1})"
-            active_sem = (
-                self._ep_sems[forced_ep]
-                if (forced_ep is not None and forced_ep in self._ep_sems)
-                else inflight_sem
-            )
-            if active_sem is not None:
-                active_sem.acquire()
             try:
-                if submit_stagger is not None:
-                    submit_stagger.wait_turn()
-                try:
-                    resp_json, up_http_bytes, dn_http_bytes = self._post_layout_parsing(
-                        req_body,
-                        context=ctx,
-                        retries=retries,
-                        page_count=len(page_indices),
-                        forced_endpoint=forced_ep,
+                resp_json, up_http_bytes, dn_http_bytes = self._post_layout_parsing(
+                    req_body, context=ctx, retries=retries,
+                    page_count=len(page_indices), forced_endpoint=forced_ep,
+                    inflight_sem=inflight_sem, submit_stagger=submit_stagger,
+                )
+            except ScanClientError as exc:
+                # The failed staged request has released both quotas before rendering.
+                if forced_ep is not None and ("Invalid file path" in str(exc) or "HTTP 400" in str(exc)):
+                    jpegs, dims_list = self._render_batch_jpegs(
+                        chunk_pdf, pdf_indices, target_dpi=eff_dpi,
+                        max_long_edge=eff_max_long,
+                        min_long_edge=1800 if need_hi_res else 1500,
                     )
-                except ScanClientError as exc:
-                    # Graceful fallback to inline Base64 upload if a staged remote file was missing/cleaned
-                    if forced_ep is not None and ("Invalid file path" in str(exc) or "HTTP 400" in str(exc)):
-                        jpegs, dims_list = self._render_batch_jpegs(
-                            chunk_pdf,
-                            pdf_indices,
-                            target_dpi=eff_dpi,
-                            max_long_edge=eff_max_long,
-                        )
-                        upload_bin_bytes = sum(len(b) for b in jpegs)
-                        req_body["files"] = [base64.b64encode(b).decode("ascii") for b in jpegs]
-                        resp_json, up_http_bytes, dn_http_bytes = self._post_layout_parsing(
-                            req_body,
-                            context=f"{ctx}[fallback]",
-                            retries=retries,
-                            page_count=len(page_indices),
-                        )
-                    else:
-                        raise
-            finally:
-                if active_sem is not None:
-                    active_sem.release()
+                    upload_bin_bytes = sum(len(b) for b in jpegs)
+                    req_body["files"] = [base64.b64encode(b).decode("ascii") for b in jpegs]
+                    resp_json, up_http_bytes, dn_http_bytes = self._post_layout_parsing(
+                        req_body, context=f"{ctx}[fallback]", retries=retries,
+                        page_count=len(page_indices), inflight_sem=inflight_sem,
+                        submit_stagger=submit_stagger,
+                    )
+                else:
+                    raise
 
             res = resp_json.get("result") or {}
             layout_pages = res.get("layoutParsingResults") or []
@@ -1860,7 +1823,6 @@ class AutoDlOcrClient:
             self.stats["download_http_bytes"] += dn_http_total
             self.stats["local_cropped_images"] += local_crop_total
             self.stats["server_images"] += server_img_total
-            self.stats["requests"] += len(batches)
 
         saved_pct = (1.0 - up_bin_total / max(1, raw_pdf_size)) * 100.0
         bw_info = {

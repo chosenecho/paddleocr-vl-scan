@@ -4,11 +4,14 @@ import argparse
 import json
 import sqlite3
 import zipfile
+from contextlib import nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from ocr_client import FORCED_DISABLED_OPTIONS
+from scan_core.models import FORCED_DISABLED_OPTIONS, RunClaim, LeaseLostError
+from scan_core.sqlite_db import connect as _runtime_connect, migrate_runtime_schema
+from scan_core.run_store import assert_owned_in_transaction, replace_plan_in_transaction
 
 DEFAULT_DB_PATH = Path("scan_state.db")
 
@@ -300,31 +303,45 @@ def _now_iso() -> str:
 
 
 def connect(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA foreign_keys = ON;")
-    conn.execute("PRAGMA journal_mode = WAL;")
-    conn.execute("PRAGMA temp_store = MEMORY;")
-    conn.execute("PRAGMA busy_timeout = 30000;")
-    return conn
+    return _runtime_connect(db_path)
 
 
 def ensure_scan_pages_schema(conn: sqlite3.Connection) -> None:
     """Idempotently ensure scan_pages and book_quality_alerts tables exist."""
     page_cols = {r[1] for r in conn.execute("PRAGMA table_info(book_sampled_pages)")}
-    if "has_issues" not in page_cols:
+    if "page_verdict" not in page_cols:
         conn.execute("ALTER TABLE book_sampled_pages ADD COLUMN page_verdict TEXT")
+    if "has_issues" not in page_cols:
         conn.execute("ALTER TABLE book_sampled_pages ADD COLUMN has_issues INTEGER NOT NULL DEFAULT 0")
-    conn.executescript(SCAN_PAGES_SCHEMA_SQL)
+    _execute_schema_statements(conn, SCAN_PAGES_SCHEMA_SQL)
     conn.execute(BOOK_QUALITY_ALERTS_SCHEMA_SQL)
+
+
+def _execute_schema_statements(conn: sqlite3.Connection, script: str) -> None:
+    """Execute DDL without executescript's implicit COMMIT."""
+    statement = ""
+    for line in script.splitlines(keepends=True):
+        statement += line
+        if sqlite3.complete_statement(statement):
+            conn.execute(statement)
+            statement = ""
+    if statement.strip():
+        conn.execute(statement)
 
 
 def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     conn = connect(db_path)
-    conn.executescript(SCHEMA_SQL)
-    ensure_scan_pages_schema(conn)
-    conn.commit()
-    return conn
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        _execute_schema_statements(conn, SCHEMA_SQL.replace("PRAGMA journal_mode = WAL;", ""))
+        ensure_scan_pages_schema(conn)
+        migrate_runtime_schema(conn)
+        conn.commit()
+        return conn
+    except BaseException:
+        conn.rollback()
+        conn.close()
+        raise
 
 
 def compute_effective_payload(
@@ -710,6 +727,7 @@ def get_book_ocr_profile(db_path: Path | str, file_name: str) -> dict[str, Any] 
     """Fetch a single book's recorded OCR payload, precheck metadata, and per-page flags from SQLite."""
     conn = connect(db_path)
     try:
+        migrate_runtime_schema(conn)
         cols = {r[1] for r in conn.execute("PRAGMA table_info(books)")}
         has_insp_mode = "inspection_mode" in cols
         insp_col = "inspection_mode" if has_insp_mode else "'api_sample' AS inspection_mode"
@@ -722,7 +740,8 @@ def get_book_ocr_profile(db_path: Path | str, file_name: str) -> dict[str, Any] 
                 use_doc_orientation_classify, use_doc_unwarping,
                 min_pixels, max_pixels, visual_ocr_only,
                 extra_ocr_payload_json, effective_ocr_payload_json, notes,
-                output_dir
+                output_dir, source_fingerprint, active_run_id, input_changed,
+                precheck_policy_fingerprint, output_provenance
             FROM books
             WHERE file_name = ?
             """,
@@ -789,6 +808,11 @@ def get_book_ocr_profile(db_path: Path | str, file_name: str) -> dict[str, Any] 
 
         return {
             "bookId": int(row["id"]),
+            "sourceFingerprint": row["source_fingerprint"],
+            "activeRunId": row["active_run_id"],
+            "inputChanged": bool(row["input_changed"]),
+            "precheckPolicyFingerprint": row["precheck_policy_fingerprint"],
+            "outputProvenance": row["output_provenance"],
             "fileName": row["file_name"],
             "filePath": row["file_path"],
             "status": row["status"],
@@ -1027,70 +1051,54 @@ def sync_book_scan_state(
     total_merged_pages: int | None = None,
     total_assets: int | None = None,
     last_error: str | None = None,
+    run_claim: RunClaim | None = None,
+    _connection: sqlite3.Connection | None = None,
 ) -> None:
-    """Update book, chunk, and per-page scan states during execution (used by main.py --db)."""
-    conn = connect(db_path)
+    """Update scan state; an internal connection keeps transaction ownership with its caller."""
+    owns_connection = _connection is None
+    conn = connect(db_path) if owns_connection else _connection
     now = _now_iso()
     try:
+        if owns_connection:
+            migrate_runtime_schema(conn)
+            conn.execute("BEGIN IMMEDIATE")
+        elif not conn.in_transaction:
+            raise ValueError("Caller connection requires an active write transaction")
+        if run_claim is not None:
+            assert_owned_in_transaction(conn, run_claim)
+            if run_claim.mode == "preview":
+                return
         if page_records is not None:
             ensure_scan_pages_schema(conn)
         row = conn.execute(
-            "SELECT id, started_at FROM books WHERE file_name = ?", (file_name,)
+            "SELECT id, started_at, active_run_id FROM books WHERE file_name = ?", (file_name,)
         ).fetchone()
         if row is None:
             return
         book_id = row["id"]
+        if run_claim is not None and book_id != run_claim.book_id:
+            raise LeaseLostError("Claim belongs to a different book")
+        if run_claim is None and row["active_run_id"]:
+            raise LeaseLostError("Active run requires a run claim")
 
-        with conn:
+        with conn if owns_connection else nullcontext():
             if plans is not None:
-                for p in plans:
-                    idx = int(p["index"])
-                    s_page = int(p.get("start_page", p.get("startPage")))
-                    e_page = int(p.get("end_page", p.get("endPage")))
-                    p_cnt = int(p.get("page_count", p.get("pageCount", e_page - s_page + 1)))
-                    ov_pages = int(p.get("overlap_leading_pages", p.get("overlapLeadingPages", 0)))
-                    s_reason = p.get("split_reason", p.get("splitReason"))
-                    s_title = p.get("start_title", p.get("startTitle"))
-                    chunk_key = f"part_{idx:02d}_p{s_page:04d}-{e_page:04d}"
-                    conn.execute(
-                        """
-                        INSERT INTO scan_chunks (
-                            book_id, chunk_index, chunk_key,
-                            start_page, end_page, page_count,
-                            overlap_leading_pages, split_reason, start_title,
-                            status, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', ?)
-                        ON CONFLICT(book_id, chunk_index) DO UPDATE SET
-                            chunk_key = excluded.chunk_key,
-                            start_page = excluded.start_page,
-                            end_page = excluded.end_page,
-                            page_count = excluded.page_count,
-                            overlap_leading_pages = excluded.overlap_leading_pages,
-                            split_reason = excluded.split_reason,
-                            start_title = excluded.start_title,
-                            updated_at = excluded.updated_at
-                        """,
-                        (
-                            book_id,
-                            idx,
-                            chunk_key,
-                            s_page,
-                            e_page,
-                            p_cnt,
-                            ov_pages,
-                            s_reason,
-                            s_title,
-                            now,
-                        ),
-                    )
-                conn.execute(
-                    "UPDATE books SET total_chunks = ?, updated_at = ? WHERE id = ?",
-                    (len(plans), now, book_id),
-                )
+                replace_plan_in_transaction(conn, book_id, plans, run_claim.run_id if run_claim else None)
 
             if chunk_record is not None:
                 plan = chunk_record["plan"]
                 idx = int(plan["index"])
+                if run_claim is not None:
+                    current = conn.execute(
+                        "SELECT run_id,start_page,end_page FROM scan_chunks WHERE book_id=? AND chunk_index=?",
+                        (book_id, idx),
+                    ).fetchone()
+                    if current is None or current["run_id"] != run_claim.run_id:
+                        raise LeaseLostError("Chunk does not belong to the current run plan")
+                    for snake, camel in (("start_page", "startPage"), ("end_page", "endPage")):
+                        supplied = plan.get(snake, plan.get(camel))
+                        if supplied is not None and int(supplied) != current[snake]:
+                            raise ValueError("Chunk page range differs from the current plan")
                 ocr_q = chunk_record.get("ocrQualitySummary") or {}
                 ch_status = chunk_record.get("status", "pending")
                 retry_cnt = chunk_record.get("retryCount")
@@ -1112,7 +1120,9 @@ def sync_book_scan_state(
                         error_msg = ?,
                         submitted_at = CASE WHEN ? = 'submitted' AND submitted_at IS NULL THEN ? ELSE submitted_at END,
                         completed_at = CASE WHEN ? = 'done' THEN ? ELSE completed_at END,
-                        updated_at = ?
+                        updated_at = ?,
+                        run_id = COALESCE(?,run_id),
+                        cache_fingerprint = COALESCE(?,cache_fingerprint)
                     WHERE book_id = ? AND chunk_index = ?
                     """,
                     (
@@ -1136,6 +1146,8 @@ def sync_book_scan_state(
                         ch_status,
                         now,
                         now,
+                        run_claim.run_id if run_claim else None,
+                        chunk_record.get("cacheFingerprint"),
                         book_id,
                         idx,
                     ),
@@ -1175,9 +1187,10 @@ def sync_book_scan_state(
                         ocr_char_count, ocr_image_count, ocr_is_empty, ocr_garbled_ratio,
                         ocr_has_repetition, ocr_has_broken_md,
                         ocr_avg_layout_score, ocr_min_layout_score, ocr_detected_angle,
-                        ocr_issues_json, has_ocr_issues, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ocr_issues_json, has_ocr_issues, updated_at, run_id
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(book_id, page_number) DO UPDATE SET
+                        run_id = excluded.run_id,
                         chunk_index = excluded.chunk_index,
                         chunk_key = excluded.chunk_key,
                         local_page_number = excluded.local_page_number,
@@ -1219,6 +1232,7 @@ def sync_book_scan_state(
                             json.dumps(pr.get("issues") or [], ensure_ascii=False),
                             1 if (pr.get("issues") or pr.get("isEmpty") or pr.get("hasRepetitionLoop") or pr.get("hasBrokenMarkdown")) else 0,
                             now,
+                            run_claim.run_id if run_claim else None,
                         )
                         for pr in page_records
                     ],
@@ -1263,7 +1277,8 @@ def sync_book_scan_state(
                 except sqlite3.OperationalError:
                     pass
     finally:
-        conn.close()
+        if owns_connection:
+            conn.close()
 
 
 def _refresh_book_quality_alerts_in_tx(

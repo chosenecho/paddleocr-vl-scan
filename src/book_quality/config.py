@@ -4,12 +4,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-# Always forced disabled in downstream PaddleOCR-VL payloads
-FORCED_DISABLED_OPTIONS: dict[str, bool] = {
-    "useChartRecognition": False,
-    "prettifyMarkdown": False,
-    "showFormulaNumber": False,
-}
+from scan_core.models import FORCED_DISABLED_OPTIONS
+
+# Bump whenever local inspection or parameter-tagging semantics change.
+PRECHECK_RULES_VERSION = "2"
 
 # Issue codes that warrant enabling geometric unwarping
 UNWARP_ISSUE_CODES: frozenset[str] = frozenset(
