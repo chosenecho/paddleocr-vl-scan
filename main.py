@@ -4,11 +4,12 @@ import argparse
 import json
 import re
 import shutil
-import subprocess
 import sys
 import threading
 import time
 import zipfile
+import uuid
+from contextlib import closing, contextmanager, nullcontext
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
@@ -28,6 +29,11 @@ from ocr_client import (
     merge_chunk_results,
 )
 from splitter import ChunkPlan, materialize_chunk_pdfs, plan_semantic_chunks
+from scan_core.fingerprints import config_fingerprint, file_fingerprint, plan_fingerprint
+from scan_core.quality_retry import is_better_quality, repetition_retry_payload, should_retry_repetition
+from scan_core.run_store import RunStore, LeaseLostError
+from scan_core.sqlite_db import connect as connect_sqlite
+from scan_core.staging import RENDER_RULE_VERSION, StageStore, load_stage, stage_render_fingerprint
 
 _INVALID_WIN_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 _DB_WRITE_LOCK = threading.Lock()
@@ -176,16 +182,14 @@ def _print_split_plan(
         )
 
 
-def _load_remote_stage(stage_dir: Path | None, book_id: int | None) -> dict[str, Any] | None:
+def _load_remote_stage(
+    stage_dir: Path | None,
+    book_id: int | None,
+    source_fingerprint: str | None = None,
+) -> dict[str, Any] | None:
     if stage_dir is None or book_id is None:
         return None
-    marker = stage_dir / f"book_{int(book_id):03d}.json"
-    if not marker.exists():
-        return None
-    try:
-        return json.loads(marker.read_text(encoding="utf-8"))
-    except Exception:
-        return None
+    return load_stage(stage_dir, book_id, source_fingerprint=source_fingerprint)
 
 
 def _load_saved_plans_from_db(
@@ -196,9 +200,7 @@ def _load_saved_plans_from_db(
     """Restore previously saved chunk boundaries from scan_chunks so resumed books skip re-planning."""
     if db_path is None or book_id is None:
         return None
-    import sqlite3
-
-    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    conn = connect_sqlite(db_path)
     try:
         rows = conn.execute(
             """
@@ -256,39 +258,48 @@ def _peek_staged_endpoint(stage_dir: Path | None, book_id: int | None) -> str | 
     return ep or None
 
 
-def _cleanup_remote_stage_async(stage_dir: Path | None, book_id: int | None) -> None:
-    if stage_dir is None or book_id is None:
-        return
-    marker = stage_dir / f"book_{int(book_id):03d}.json"
-    if not marker.exists():
-        return
-    try:
-        meta = json.loads(marker.read_text(encoding="utf-8"))
-    except Exception:
-        meta = None
-    marker.unlink(missing_ok=True)
-    if not isinstance(meta, dict):
-        return
-    ssh_host = meta.get("sshHost")
-    remote_dir = meta.get("remoteDir")
-    if ssh_host and remote_dir and str(remote_dir).startswith("/root/autodl-tmp/"):
-        def _rm() -> None:
+_CLEANUP_LOCK = threading.Lock()
+_CLEANUP_WORKERS: dict[str, tuple[threading.Thread, float]] = {}
+
+
+def _retry_stage_cleanup_async(db_path: Path, *, immediate: bool = False) -> None:
+    """Retry durable cleanup without blocking queue discovery on SSH."""
+    key = str(Path(db_path).resolve())
+    with _CLEANUP_LOCK:
+        previous = _CLEANUP_WORKERS.get(key)
+        if previous and (previous[0].is_alive() or (not immediate and time.monotonic() - previous[1] < 30)):
+            return
+        def cleanup() -> None:
             try:
-                ssh_bin = (
-                    r"C:\Program Files\Git\usr\bin\ssh.exe"
-                    if Path(r"C:\Program Files\Git\usr\bin\ssh.exe").exists()
-                    else (shutil.which("ssh") or "ssh")
-                )
-                subprocess.run(
-                    [ssh_bin, "-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=8", str(ssh_host), f"rm -rf {remote_dir}"],
-                    stdout=subprocess.DEVNULL,
-                    stderr=subprocess.DEVNULL,
-                    timeout=20,
-                    check=False,
-                )
-            except Exception:
-                pass
-        threading.Thread(target=_rm, daemon=True).start()
+                StageStore(db_path).cleanup_pending()
+            except Exception as exc:
+                print(f"[暂存清理待重试] {exc}", file=sys.stderr, flush=True)
+        worker = threading.Thread(target=cleanup, name="stage-cleanup", daemon=True)
+        _CLEANUP_WORKERS[key] = (worker, time.monotonic())
+        worker.start()
+
+
+def _cleanup_remote_stage_async(db_path: Path | None, meta: dict[str, Any] | None) -> None:
+    """Persist cleanup intent before starting best-effort SSH cleanup."""
+    if db_path is None or not meta:
+        return
+    if StageStore(db_path).request_cleanup(str(meta["stageId"]), str(meta["sourceFingerprint"])):
+        _retry_stage_cleanup_async(db_path, immediate=True)
+
+
+def _request_completed_stages(db_path: Path, book_id: int, source_fp: str,
+                              run_id: str | None = None) -> None:
+    with closing(connect_sqlite(db_path)) as conn:
+        rows = conn.execute("""SELECT stage_id,source_fingerprint,status FROM stage_artifacts
+            WHERE book_id=? AND status IN ('ready','cleanup_pending')
+              AND (source_fingerprint=? OR updated_at <= COALESCE(
+                (SELECT started_at FROM scan_runs WHERE run_id=?),''))""",
+            (book_id, source_fp, run_id)).fetchall()
+    for row in rows:
+        if row["status"] == "ready":
+            _cleanup_remote_stage_async(db_path, {"stageId": row["stage_id"], "sourceFingerprint": row["source_fingerprint"]})
+    if any(row["status"] == "cleanup_pending" for row in rows):
+        _retry_stage_cleanup_async(db_path)
 
 
 def _process_single_chunk(
@@ -312,24 +323,44 @@ def _process_single_chunk(
     submit_stagger: _SubmitStagger | None = None,
     book_id: int | None = None,
     stage_dir: Path | None = None,
+    run_claim: Any | None = None,
+    stage_meta: dict[str, Any] | None = None,
 ) -> tuple[int, Path, dict[str, Any]]:
     chunk_key = f"part_{plan.index:02d}_p{plan.start_page:04d}-{plan.end_page:04d}"
     log_tag = f"{book_tag}{chunk_key}"
     zip_path = zips_dir / f"{chunk_key}.zip"
 
+    cache_fp = config_fingerprint({
+        "source": manifest.get("sourceFingerprint"),
+        "config": manifest.get("configFingerprint"),
+        "plan": plan.to_dict(),
+        "payload": chunk_payload,
+    })
+
+    def _persist(record: dict[str, Any]) -> None:
+        if run_claim is not None:
+            RunStore(db_path).assert_owned(run_claim)
+        record.update(cacheFingerprint=cache_fp, runId=manifest.get("runId"))
+        with manifest_lock:
+            manifest.setdefault("chunks", {})[chunk_key] = record
+            _save_manifest(manifest_path, manifest)
+        _sync_db_locked(db_path, pdf_name, chunk_record=record, run_claim=run_claim)
+
     with manifest_lock:
         cached = dict(manifest.get("chunks", {}).get(chunk_key, {}))
+    if cached.get("cacheFingerprint") != cache_fp:
+        cached = {}
 
     if not force and cached.get("status") == "done" and zip_path.exists() and zipfile.is_zipfile(zip_path):
         print(f"[{log_tag}] 已命中本地缓存，跳过上传: {zip_path.name}", flush=True)
-        _sync_db_locked(db_path, pdf_name, chunk_record=cached)
+        _persist(cached)
         return plan.index, zip_path, cached
 
     # Fast synchronous mini-batch path for AutoDL FastDeploy Gateway (/layout-parsing)
     if isinstance(client, AutoDlOcrClient):
         used_payload = dict(chunk_payload)
         retry_count = int(cached.get("retryCount") or 0)
-        remote_stage = _load_remote_stage(stage_dir, book_id)
+        remote_stage = stage_meta if stage_meta and plan.index in stage_meta.get("_compatibleChunkIndices", []) else None
         mode_desc = (
             f"staged@{remote_stage['endpoint'].rsplit('://', 1)[-1]}"
             if remote_stage and str(remote_stage.get("endpoint") or "").rstrip("/") in client.base_urls
@@ -343,19 +374,32 @@ def _process_single_chunk(
         )
         try:
             direct_source = chunk_pdf.resolve() != (zips_dir.parent / "chunks" / f"{chunk_key}.pdf").resolve()
-            job_id, ocr_quality, bw = client.process_chunk_to_zip(
-                chunk_pdf,
-                zip_path,
-                optional_payload=used_payload,
-                inflight_sem=inflight_sem,
-                submit_stagger=submit_stagger,
-                retries=1 + max(0, int(chunk_retries)),
-                label=log_tag,
-                remote_stage=remote_stage,
-                global_start_page=plan.start_page,
-                source_page_offset=(plan.start_page - 1) if direct_source else 0,
-                chunk_page_count=plan.page_count if direct_source else None,
-            )
+            def _run_direct(payload: dict[str, Any], target: Path) -> tuple[str, dict[str, Any], dict[str, Any]]:
+                if run_claim is not None:
+                    RunStore(db_path).assert_owned(run_claim)
+                return client.process_chunk_to_zip(
+                    chunk_pdf, target, optional_payload=payload,
+                    inflight_sem=inflight_sem, submit_stagger=submit_stagger,
+                    retries=1 + max(0, int(chunk_retries)), label=log_tag,
+                    remote_stage=remote_stage, global_start_page=plan.start_page,
+                    source_page_offset=(plan.start_page - 1) if direct_source else 0,
+                    chunk_page_count=plan.page_count if direct_source else None,
+                )
+
+            job_id, ocr_quality, bw = _run_direct(used_payload, zip_path)
+            if should_retry_repetition(ocr_quality, enabled=auto_retry_repetition):
+                retry_count += 1
+                retry_payload = repetition_retry_payload(used_payload)
+                retry_zip = zip_path.with_suffix(".retry.zip")
+                try:
+                    retry_job, retry_quality, retry_bw = _run_direct(retry_payload, retry_zip)
+                    if is_better_quality(retry_quality, ocr_quality):
+                        retry_zip.replace(zip_path)
+                        job_id, ocr_quality, bw, used_payload = retry_job, retry_quality, retry_bw, retry_payload
+                except ScanClientError as retry_exc:
+                    print(f"[{log_tag}] 重复幻觉重试失败({retry_exc})，保留首次结果。", flush=True)
+                finally:
+                    retry_zip.unlink(missing_ok=True)
         except Exception as exc:
             fail_rec = {
                 "chunkKey": chunk_key,
@@ -367,10 +411,7 @@ def _process_single_chunk(
                 "retryCount": retry_count + 1,
                 "errorMsg": str(exc),
             }
-            with manifest_lock:
-                manifest.setdefault("chunks", {})[chunk_key] = fail_rec
-                _save_manifest(manifest_path, manifest)
-            _sync_db_locked(db_path, pdf_name, chunk_record=fail_rec)
+            _persist(fail_rec)
             raise
 
         up_desc = (
@@ -410,10 +451,7 @@ def _process_single_chunk(
                 "suggestions": ocr_quality.get("suggestions", []),
             },
         }
-        with manifest_lock:
-            manifest.setdefault("chunks", {})[chunk_key] = record
-            _save_manifest(manifest_path, manifest)
-        _sync_db_locked(db_path, pdf_name, chunk_record=record)
+        _persist(record)
         return plan.index, zip_path, record
 
     def _run_attempt(
@@ -459,10 +497,7 @@ def _process_single_chunk(
                     "submittedPayload": payload_to_use,
                     "retryCount": retry_count,
                 }
-                with manifest_lock:
-                    manifest.setdefault("chunks", {})[chunk_key] = submitted_rec
-                    _save_manifest(manifest_path, manifest)
-                _sync_db_locked(db_path, pdf_name, chunk_record=submitted_rec)
+                _persist(submitted_rec)
 
             client.poll_until_done(
                 job_id,
@@ -536,51 +571,44 @@ def _process_single_chunk(
             "retryCount": retry_count,
             "errorMsg": str(last_exc),
         }
-        with manifest_lock:
-            manifest.setdefault("chunks", {})[chunk_key] = fail_rec
-            _save_manifest(manifest_path, manifest)
-        _sync_db_locked(db_path, pdf_name, chunk_record=fail_rec)
+        _persist(fail_rec)
         raise last_exc
 
     # Auto-retry once if upstream VLM suffered repetition loop hallucination and failed quality
-    if auto_retry_repetition and not ocr_quality.get("passed", True):
-        issue_codes = {i.get("code") for i in ocr_quality.get("issues", [])}
-        if "REPETITION_LOOP_DETECTED" in issue_codes:
-            print(
-                f"[{log_tag}] 检测到重复幻觉 (REPETITION_LOOP_DETECTED)，自动调整 repetitionPenalty=1.2, temperature=0.1 重试一次...",
-                flush=True,
+    if should_retry_repetition(ocr_quality, enabled=auto_retry_repetition):
+        print(
+            f"[{log_tag}] 检测到重复幻觉 (REPETITION_LOOP_DETECTED)，自动调整 repetitionPenalty=1.2, temperature=0.1 重试一次...",
+            flush=True,
+        )
+        retry_count += 1
+        retry_payload = repetition_retry_payload(used_payload)
+        retry_zip = zip_path.with_suffix(".retry.zip")
+        try:
+            new_job_id, new_quality, _ = _run_attempt(
+                retry_payload,
+                resume_job_id=None,
+                retry_count=retry_count,
+                target_zip_path=retry_zip,
             )
-            retry_count += 1
-            retry_payload = {**used_payload, "repetitionPenalty": 1.2, "temperature": 0.1}
-            retry_zip = zip_path.with_suffix(".retry.zip")
-            try:
-                new_job_id, new_quality, _ = _run_attempt(
-                    retry_payload,
-                    resume_job_id=None,
-                    retry_count=retry_count,
-                    target_zip_path=retry_zip,
-                )
-                old_rank = (bool(ocr_quality.get("passed")), int(ocr_quality.get("score") or 0))
-                new_rank = (bool(new_quality.get("passed")), int(new_quality.get("score") or 0))
-                if new_rank > old_rank:
-                    retry_zip.replace(zip_path)
-                    job_id, ocr_quality, used_payload = new_job_id, new_quality, retry_payload
-                    print(
-                        f"[{log_tag}] 重试结果更优 ({old_rank} -> {new_rank})，已采用重试结果。",
-                        flush=True,
-                    )
-                else:
-                    retry_zip.unlink(missing_ok=True)
-                    print(
-                        f"[{log_tag}] 重试结果未优于首次 ({new_rank} <= {old_rank})，保留首次下载结果。",
-                        flush=True,
-                    )
-            except ScanClientError as retry_exc:
-                retry_zip.unlink(missing_ok=True)
+            if is_better_quality(new_quality, ocr_quality):
+                retry_zip.replace(zip_path)
+                job_id, ocr_quality, used_payload = new_job_id, new_quality, retry_payload
                 print(
-                    f"[{log_tag}] 重复幻觉重试失败({retry_exc})，保留首次下载结果。",
+                    f"[{log_tag}] 重试结果更优，已采用重试结果。",
                     flush=True,
                 )
+            else:
+                retry_zip.unlink(missing_ok=True)
+                print(
+                    f"[{log_tag}] 重试结果未优于首次，保留首次下载结果。",
+                    flush=True,
+                )
+        except ScanClientError as retry_exc:
+            retry_zip.unlink(missing_ok=True)
+            print(
+                f"[{log_tag}] 重复幻觉重试失败({retry_exc})，保留首次下载结果。",
+                flush=True,
+            )
 
     record = {
         "chunkKey": chunk_key,
@@ -600,15 +628,354 @@ def _process_single_chunk(
             "suggestions": ocr_quality.get("suggestions", []),
         },
     }
-    with manifest_lock:
-        manifest.setdefault("chunks", {})[chunk_key] = record
-        _save_manifest(manifest_path, manifest)
-    _sync_db_locked(db_path, pdf_name, chunk_record=record)
+    _persist(record)
 
     return plan.index, zip_path, record
 
 
-def scan_single_pdf(
+def _assert_input_unchanged(pdf_path: Path, source_fp: str, db_path: Path | None,
+                            claim: Any | None) -> None:
+    try:
+        unchanged = file_fingerprint(pdf_path) == source_fp
+    except (OSError, RuntimeError):
+        unchanged = False
+    if unchanged:
+        return
+    if db_path is not None and claim is not None:
+        with _DB_WRITE_LOCK, closing(connect_sqlite(db_path)) as conn, conn:
+            conn.execute("""UPDATE books SET input_changed=1 WHERE id=? AND active_run_id=?
+                AND EXISTS (SELECT 1 FROM scan_runs WHERE run_id=? AND owner_token=?)""",
+                (claim.book_id, claim.run_id, claim.run_id, claim.owner_token))
+    raise ScanClientError("PDF input changed during OCR; result remains unpublished")
+
+
+def _scan_configuration(client: Any, prepared: dict[str, Any], kwargs: dict[str, Any]) -> str:
+    """Only output-affecting, effective settings identify a result cache."""
+    payloads = {str(i): value for i, value in enumerate(prepared["chunkPayloads"])}
+    if isinstance(client, AutoDlOcrClient) and not client.allow_doc_preprocessor:
+        payloads = {key: {k: v for k, v in value.items()
+                          if k not in {"useDocUnwarping", "useDocOrientationClassify"}}
+                    for key, value in payloads.items()}
+    settings = {name: getattr(client, name, None) for name in (
+        "upload_mode", "render_dpi", "max_long_edge", "jpeg_quality", "grayscale",
+        "md_images", "crop_jpg_quality", "return_pruned_result", "allow_doc_preprocessor",
+    )}
+    return config_fingerprint({
+        "version": 2, "backend": getattr(client, "backend_name", type(client).__name__),
+        "modelVersions": getattr(client, "_scan_model_versions", {}),
+        "settings": settings, "payloads": payloads,
+        "plan": prepared["chunkPlans"], "autoRetryRepetition": kwargs.get("auto_retry_repetition", True),
+    })
+
+
+def _seed_run_cache(run_root: Path, attempt: Path, meta: dict[str, Any]) -> None:
+    """Copy completed immutable ZIPs; each owner writes its own attempt directory."""
+    merged: dict[str, Any] = {**meta, "chunks": {}}
+    candidates = sorted(run_root.glob("*/manifest.json"), key=lambda p: p.stat().st_mtime_ns)
+    for path in candidates:
+        if path.parent == attempt:
+            continue
+        try:
+            old = _load_manifest(path)
+            if any(old.get(k) != meta[k] for k in ("runId", "sourceFingerprint", "configFingerprint", "planFingerprint")):
+                continue
+            for key, record in old.get("chunks", {}).items():
+                if not isinstance(record, dict) or record.get("status") != "done" or not record.get("cacheFingerprint"):
+                    continue
+                # Use the known cache layout, never an arbitrary path from JSON.
+                if not re.fullmatch(r"part_\d+_p\d+-\d+", key):
+                    continue
+                source = path.parent / "zips" / f"{key}.zip"
+                if source.is_file() and zipfile.is_zipfile(source):
+                    target = attempt / "zips" / source.name
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    shutil.copy2(source, target)
+                    merged["chunks"][key] = {**record, "zipPath": str(target)}
+        except (OSError, ValueError, TypeError):
+            continue
+    _save_manifest(attempt / "manifest.json", merged)
+
+
+_PUBLISH_NAMES = ("document.md", "pages", "imgs", "overlap", "report.json")
+
+
+def _remove_output(path: Path, root: Path) -> None:
+    if not path.resolve().is_relative_to(root.resolve()) or path.resolve() == root.resolve():
+        raise ValueError("Output operation escaped its book directory")
+    if path.is_symlink() or path.is_file():
+        path.unlink()
+    elif path.exists():
+        shutil.rmtree(path)
+
+
+@contextmanager
+def _publication_lock(root: Path):
+    """Serialize recovery/publication across processes, including expired owners."""
+    root.mkdir(parents=True, exist_ok=True)
+    with (root / ".publish.lock").open("a+b") as handle:
+        if handle.tell() == 0:
+            handle.write(b"0")
+            handle.flush()
+        handle.seek(0)
+        if sys.platform == "win32":
+            import msvcrt
+            while True:
+                try:
+                    msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+                    break
+                except OSError:
+                    time.sleep(0.05)
+            try:
+                yield
+            finally:
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(handle, fcntl.LOCK_UN)
+
+
+def _recover_publication(root: Path, db_path: Path | None, claim: Any | None = None) -> None:
+    with _publication_lock(root):
+        if claim is not None:
+            RunStore(db_path).assert_owned(claim)
+        _recover_publication_unlocked(root, db_path)
+
+
+def _recover_publication_unlocked(root: Path, db_path: Path | None) -> None:
+    journal_path = root / ".publish.json"
+    if not journal_path.exists():
+        return
+    journal = json.loads(journal_path.read_text(encoding="utf-8"))
+    attempt = (root / journal["attempt"]).resolve()
+    if not attempt.is_relative_to(root.resolve() / "runs"):
+        raise ValueError("Invalid publication recovery directory")
+    committed = journal.get("state") == "committed"
+    if db_path is not None:
+        with closing(connect_sqlite(db_path)) as conn, conn:
+            row = conn.execute("SELECT status FROM scan_runs WHERE run_id=?", (journal["runId"],)).fetchone()
+            committed = bool(row and row["status"] == "done")
+    if not committed:
+        for name, had_original in journal["originals"].items():
+            if name not in _PUBLISH_NAMES:
+                raise ValueError("Invalid publication target")
+            backup = attempt / ".publish-backup" / name
+            target = root / name
+            if backup.exists():
+                _remove_output(target, root)
+                backup.replace(target)
+            elif not had_original and (name in journal.get("installed", []) or journal.get("inProgress") == name):
+                _remove_output(target, root)
+    for name in (".publish-backup", ".publish-prepared"):
+        _remove_output(attempt / name, root)
+    journal_path.unlink(missing_ok=True)
+
+
+@contextmanager
+def _publish_run_output(root: Path, attempt: Path, run_id: str, db_path: Path | None,
+                        claim: Any | None = None):
+    with _publication_lock(root):
+        if claim is not None:
+            RunStore(db_path).assert_owned(claim)
+        _recover_publication_unlocked(root, db_path)
+        with _publish_run_output_unlocked(root, attempt, run_id, db_path, claim):
+            yield
+
+
+@contextmanager
+def _publish_run_output_unlocked(root: Path, attempt: Path, run_id: str,
+                                 db_path: Path | None, claim: Any | None):
+    """Keep backups until DB commit; caller holds the process publication lock."""
+    root.mkdir(parents=True, exist_ok=True)
+    backup = attempt / ".publish-backup"
+    staging = attempt / ".publish-prepared"
+    backup.mkdir()
+    staging.mkdir()
+    for name in _PUBLISH_NAMES:
+        source = attempt / name
+        if source.is_dir():
+            shutil.copytree(source, staging / name)
+        elif source.is_file():
+            shutil.copy2(source, staging / name)
+    journal = {"runId": run_id, "ownerToken": claim.owner_token if claim else attempt.name,
+               "attempt": str(attempt.relative_to(root)),
+               "state": "prepared", "installed": [], "inProgress": None,
+               "originals": {name: (root / name).exists() for name in _PUBLISH_NAMES}}
+    journal_path = root / ".publish.json"
+    _save_manifest(journal_path, journal)
+    try:
+        if claim is not None:
+            RunStore(db_path).assert_owned(claim)
+        for name in _PUBLISH_NAMES:
+            journal["inProgress"] = name
+            _save_manifest(journal_path, journal)
+            target = root / name
+            if target.exists():
+                target.replace(backup / name)
+            replacement = staging / name
+            if replacement.exists():
+                replacement.replace(target)
+            journal["installed"].append(name)
+            _save_manifest(journal_path, journal)
+        journal["inProgress"] = None
+        yield
+        journal["state"] = "committed"
+        _save_manifest(journal_path, journal)
+    finally:
+        _recover_publication_unlocked(root, db_path)
+
+
+def scan_single_pdf(client: PdOcrClient | AutoDlOcrClient, pdf_path: Path,
+                    output_dir: Path, **kwargs: Any) -> dict[str, Any]:
+    """Own one run from input snapshot through publication and final commit."""
+    pdf_path, root = Path(pdf_path), Path(output_dir).resolve()
+    source_fp = file_fingerprint(pdf_path)
+    profile = kwargs.get("book_profile")
+    db_path = kwargs.get("db_path")
+    force = bool(kwargs.get("force", False))
+    preview = kwargs.get("page_range") is not None
+    dry_run = bool(kwargs.get("dry_run", False))
+    precheck_is_current = False
+    if profile is not None:
+        profile = dict(profile)
+        known_source = profile.get("sourceFingerprint")
+        precheck_is_current = (known_source == source_fp and bool(profile.get("precheckPolicyFingerprint"))
+                               and not profile.get("inputChanged"))
+        if profile.get("status") == "done" and not preview and not force and profile.get("outputProvenance") == "legacy_unverified":
+            if known_source is None or known_source == source_fp:
+                if db_path is not None and not dry_run and known_source is None:
+                    with _DB_WRITE_LOCK, closing(connect_sqlite(db_path)) as conn, conn:
+                        conn.execute("UPDATE books SET source_fingerprint=? WHERE id=? AND source_fingerprint IS NULL AND active_run_id IS NULL", (source_fp, profile["bookId"]))
+                print(f"[历史结果保留] {pdf_path.name}: legacy_unverified；使用 --force 重新核实。", flush=True)
+                return {"skipped": True, "reason": "legacy_unverified"}
+        if known_source != source_fp or profile.get("inputChanged") or not profile.get("precheckPolicyFingerprint"):
+            # Old quality flags describe the old PDF. Explicit caller overrides survive.
+            profile.update(preCheckedAt=None, inspectionMode=None, payload={}, unwarpPages=set(),
+                           minPixelsPages=set(), severePages=set())
+        kwargs["book_profile"] = profile
+    preflight_kwargs = {**kwargs, "dry_run": True}
+    prepared = _scan_single_pdf_impl(client, pdf_path, root, **preflight_kwargs)
+    if dry_run:
+        return prepared
+    cfg_fp = _scan_configuration(client, prepared, kwargs)
+    book_id = int(profile["bookId"]) if profile is not None else None
+    store = RunStore(db_path) if db_path is not None and book_id is not None else None
+    if store is not None and not force and not preview:
+        with closing(connect_sqlite(db_path)) as conn, conn:
+            done = conn.execute("""SELECT r.run_id,r.report_json FROM scan_runs r JOIN books b ON b.id=r.book_id
+                WHERE r.book_id=? AND r.mode='full' AND r.status='done' AND b.status='done'
+                  AND r.source_fingerprint=? AND r.config_fingerprint=?
+                ORDER BY r.completed_at DESC LIMIT 1""", (book_id, source_fp, cfg_fp)).fetchone()
+        if done:
+            _recover_publication(root, db_path)
+        if done and (root / "document.md").is_file() and (root / "report.json").is_file():
+            published = json.loads((root / "report.json").read_text(encoding="utf-8"))
+            if published.get("sourceFingerprint") == source_fp and published.get("configFingerprint") == cfg_fp:
+                print(f"[已完成跳过] {pdf_path.name}: 来源和生效配置一致。", flush=True)
+                try:
+                    _request_completed_stages(db_path, book_id, source_fp, done["run_id"])
+                except Exception as exc:
+                    print(f"[暂存回收待重试] {exc}", file=sys.stderr, flush=True)
+                return {**json.loads(done["report_json"] or "{}"), "skipped": True}
+    with _DB_WRITE_LOCK:
+        claim = store.claim_book(book_id, source_fp, cfg_fp, mode="preview" if preview else "full", force=force) if store else None
+    if store is not None and claim is None:
+        print(f"[任务忙] {pdf_path.name}: 其他进程持有活动租约。", flush=True)
+        return {"skipped": True, "busy": True, "reason": "active_lease"}
+    run_id = claim.run_id if claim else (uuid.uuid4().hex if force else config_fingerprint([source_fp, cfg_fp])[:32])
+    owner = claim.owner_token if claim else uuid.uuid4().hex
+    run_root = root / ("previews" if preview else "runs") / run_id / "attempts"
+    attempt = run_root / owner
+    committed = False
+    try:
+        with store.heartbeat(claim) if store else nullcontext():
+            attempt.mkdir(parents=True, exist_ok=False)
+            meta = {"schemaVersion": 2, "runId": run_id, "sourceFingerprint": source_fp,
+                    "configFingerprint": cfg_fp, "planFingerprint": plan_fingerprint(prepared["chunkPlans"])}
+            stage = None
+            if precheck_is_current and store is not None and kwargs.get("stage_dir") is not None and isinstance(client, AutoDlOcrClient):
+                candidate = load_stage(kwargs["stage_dir"], book_id, source_fp)
+                required = {"renderRuleVersion", "renderDpi", "maxLongEdge", "jpegQuality",
+                            "grayscale", "hiResPages", "bookMinPixels"}
+                if (candidate and required.issubset(candidate)
+                        and candidate["renderRuleVersion"] == RENDER_RULE_VERSION
+                        and candidate["pageCount"] == prepared["totalPages"]
+                        and isinstance(candidate["hiResPages"], list)
+                        and all(type(n) is int and 1 <= n <= candidate["pageCount"] for n in candidate["hiResPages"])
+                        and type(candidate["bookMinPixels"]) is bool):
+                    high_pages = set(candidate["hiResPages"])
+                    render_fp = stage_render_fingerprint(
+                        render_dpi=client.render_dpi, max_long_edge=client.max_long_edge,
+                        jpeg_quality=client.jpeg_quality, grayscale=client.grayscale,
+                        hi_res_pages=high_pages, book_min_pixels=candidate["bookMinPixels"])
+                    if candidate["renderFingerprint"] == render_fp:
+                        compatible = [p["index"] for p, payload in zip(prepared["chunkPlans"], prepared["chunkPayloads"], strict=True)
+                            if all((candidate["bookMinPixels"] or n in high_pages) == bool(payload.get("minPixels"))
+                                   for n in range(p["start_page"], p["end_page"] + 1))]
+                        with closing(connect_sqlite(db_path)) as conn:
+                            ready = conn.execute("SELECT status FROM stage_artifacts WHERE stage_id=?", (candidate["stageId"],)).fetchone()
+                        if compatible and ready and ready["status"] == "ready":
+                            stage = {**candidate, "_compatibleChunkIndices": compatible}
+            if not preview:
+                _recover_publication(root, db_path, claim)
+            if not force:
+                _seed_run_cache(run_root, attempt, meta)
+            report = _scan_single_pdf_impl(client, pdf_path, attempt, **kwargs,
+                                          run_claim=claim, run_meta=meta, stage_meta=stage, prepared=prepared)
+            _assert_input_unchanged(pdf_path, source_fp, db_path, claim)
+            if store:
+                store.assert_owned(claim)
+            page_records = report.pop("_pageRecords", [])
+            report.update(meta, runDir=str(attempt), outputDir=str(attempt if preview else root), preview=preview)
+            if not preview:
+                report["merge"].update(documentMd=str(root / "document.md"), pagesDir=str(root / "pages"))
+            (attempt / "report.json").write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+            if preview:
+                if store:
+                    with _DB_WRITE_LOCK:
+                        store.finish_book(claim, report)
+                committed = True
+            else:
+                with _publish_run_output(root, attempt, run_id, db_path, claim):
+                    _assert_input_unchanged(pdf_path, source_fp, db_path, claim)
+                    if store:
+                        with _DB_WRITE_LOCK:
+                            store.complete_book(claim, report, page_records)
+                    committed = True
+        if not preview:
+            try:
+                _cleanup_remote_stage_async(db_path, stage)
+                if db_path is not None and book_id is not None:
+                    _request_completed_stages(db_path, book_id, source_fp, run_id)
+            except Exception as exc:
+                print(f"[暂存回收待重试] {exc}", file=sys.stderr, flush=True)
+            if db_path is not None and kwargs.get("auto_export_index", True):
+                try:
+                    with _DB_WRITE_LOCK:
+                        export_low_quality_pages_index(db_path)
+                except Exception as exc:
+                    print(f"[索引导出待重试] {exc}", file=sys.stderr, flush=True)
+        return report
+    except BaseException as exc:
+        if committed:
+            if not isinstance(exc, Exception):
+                raise
+            print(f"[运行已完成，发布收尾待恢复] {exc}", file=sys.stderr, flush=True)
+            return report
+        if store:
+            try:
+                with _DB_WRITE_LOCK:
+                    store.fail_run(claim, exc)
+            except LeaseLostError:
+                pass
+        raise
+
+
+def _scan_single_pdf_impl(
     client: PdOcrClient | AutoDlOcrClient,
     pdf_path: Path,
     output_dir: Path,
@@ -634,97 +1001,111 @@ def scan_single_pdf(
     book_tag: str = "",
     auto_export_index: bool = True,
     stage_dir: Path | None = None,
+    run_claim: Any | None = None,
+    run_meta: dict[str, Any] | None = None,
+    stage_meta: dict[str, Any] | None = None,
+    prepared: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    print(f"\n>>> 开始处理: {pdf_path.name}", flush=True)
+    if prepared is None:
+        print(f"\n>>> 开始处理: {pdf_path.name}", flush=True)
 
-    # 1. Reuse SQLite full-page precheck when available; otherwise run remote local quality check
-    if book_profile and book_profile.get("preCheckedAt"):
-        pre_quality = {
-            "source": f"sqlite:{book_profile.get('inspectionMode')}",
-            "passed": book_profile.get("prePassed"),
-            "verdict": book_profile.get("preVerdict"),
-            "score": book_profile.get("preScore"),
-            "documentType": book_profile.get("documentType"),
-            "pageCount": book_profile.get("pageCount"),
-            "issues": book_profile.get("issues", []),
-            "recommendedOcrPayload": book_profile.get("payload", {}),
-        }
-        print(
-            f"[复用DB全页预检] id={book_profile['bookId']} status={book_profile['status']} "
-            f"verdict={pre_quality['verdict']} score={pre_quality['score']} "
-            f"type={pre_quality['documentType']} pages={pre_quality['pageCount']} "
-            f"(unwarp页={len(book_profile.get('unwarpPages', ()))}, minPx页={len(book_profile.get('minPixelsPages', ()))})",
-            flush=True,
-        )
-        if book_profile["status"] == "review_needed" and not allow_reject:
-            raise ScanClientError(
-                f"Book id={book_profile['bookId']} is marked review_needed. "
-                "Release it or use --allow-reject to force scanning."
-            )
+    if prepared is not None:
+        pre_quality = prepared["preQuality"]
+        effective_payload = prepared["effectiveOcrPayload"]
+        total_pages = prepared["totalPages"]
+        plans = [ChunkPlan(**{k: v for k, v in p.items() if k not in {"page_count", "logical_page_count"}}) for p in prepared["chunkPlans"]]
+        chunk_payloads = prepared["chunkPayloads"]
+        book_id_val = int(book_profile["bookId"]) if book_profile else None
     else:
-        pre_quality = client.inspect_pdf_quality(pdf_path)
-        print(
-            f"[预检] passed={pre_quality['passed']} verdict={pre_quality['verdict']} "
-            f"score={pre_quality['score']} type={pre_quality['documentType']} "
-            f"pages={pre_quality['pageCount']}",
-            flush=True,
-        )
-        for issue in pre_quality.get("issues", []):
-            print(f"  - [{issue['severity']}] {issue['code']}: {issue['message']}", flush=True)
+        # 1. Reuse SQLite full-page precheck when available; otherwise run remote local quality check
+        if book_profile and book_profile.get("preCheckedAt"):
+            pre_quality = {
+                "source": f"sqlite:{book_profile.get('inspectionMode')}",
+                "passed": book_profile.get("prePassed"),
+                "verdict": book_profile.get("preVerdict"),
+                "score": book_profile.get("preScore"),
+                "documentType": book_profile.get("documentType"),
+                "pageCount": book_profile.get("pageCount"),
+                "issues": book_profile.get("issues", []),
+                "recommendedOcrPayload": book_profile.get("payload", {}),
+            }
+            print(
+                f"[复用DB全页预检] id={book_profile['bookId']} status={book_profile['status']} "
+                f"verdict={pre_quality['verdict']} score={pre_quality['score']} "
+                f"type={pre_quality['documentType']} pages={pre_quality['pageCount']} "
+                f"(unwarp页={len(book_profile.get('unwarpPages', ()))}, minPx页={len(book_profile.get('minPixelsPages', ()))})",
+                flush=True,
+            )
+            if book_profile["status"] == "review_needed" and not allow_reject:
+                raise ScanClientError(
+                    f"Book id={book_profile['bookId']} is marked review_needed. "
+                    "Release it or use --allow-reject to force scanning."
+                )
+        else:
+            pre_quality = client.inspect_pdf_quality(pdf_path)
+            print(
+                f"[预检] passed={pre_quality['passed']} verdict={pre_quality['verdict']} "
+                f"score={pre_quality['score']} type={pre_quality['documentType']} "
+                f"pages={pre_quality['pageCount']}",
+                flush=True,
+            )
+            for issue in pre_quality.get("issues", []):
+                print(f"  - [{issue['severity']}] {issue['code']}: {issue['message']}", flush=True)
 
-        if not pre_quality["passed"] and not allow_reject:
-            raise ScanClientError(
-                f"PDF pre-check rejected ({pre_quality['verdict']}, score={pre_quality['score']}). "
-                "Use --allow-reject to force scanning."
+            if not pre_quality["passed"] and not allow_reject:
+                raise ScanClientError(
+                    f"PDF pre-check rejected ({pre_quality['verdict']}, score={pre_quality['score']}). "
+                    "Use --allow-reject to force scanning."
+                )
+
+        effective_payload = build_effective_ocr_payload(
+            recommended=pre_quality.get("recommendedOcrPayload"),
+            extra=extra_payload,
+        )
+
+        # 2. Compute semantic-aware chunk plan (reuse saved DB plan when resuming; zero-raster fast split for AutoDL)
+        book_id_val: int | None = (
+            int(book_profile["bookId"])
+            if book_profile and book_profile.get("bookId") is not None
+            else None
+        )
+        expected_pages_val: int | None = (
+            int(pre_quality.get("pageCount"))
+            if pre_quality.get("pageCount") is not None
+            else None
+        )
+        saved_plans = (
+            _load_saved_plans_from_db(db_path, book_id_val, expected_pages_val)
+            if (not force and page_range is None and run_claim is not None
+                and book_profile and book_profile.get("activeRunId") == run_claim.run_id)
+            else None
+        )
+        if saved_plans is not None and expected_pages_val is not None:
+            total_pages, plans = expected_pages_val, saved_plans
+        else:
+            total_pages, plans = plan_semantic_chunks(
+                pdf_path,
+                max_pages=max_pages,
+                overlap=overlap,
+                page_range=page_range,
+                fast_no_raster=isinstance(client, AutoDlOcrClient),
             )
 
-    effective_payload = build_effective_ocr_payload(
-        recommended=pre_quality.get("recommendedOcrPayload"),
-        extra=extra_payload,
-    )
+        # Compute per-chunk precision payloads
+        chunk_payloads: list[dict[str, Any]] = []
+        for p in plans:
+            c_payload, _ = build_chunk_ocr_payload(
+                book_profile,
+                p.start_page,
+                p.end_page,
+                fallback_payload=effective_payload,
+                cli_extra=cli_extra_payload,
+                per_chunk_precision=per_chunk_precision,
+            )
+            chunk_payloads.append(c_payload)
 
-    # 2. Compute semantic-aware chunk plan (reuse saved DB plan when resuming; zero-raster fast split for AutoDL)
-    book_id_val: int | None = (
-        int(book_profile["bookId"])
-        if book_profile and book_profile.get("bookId") is not None
-        else None
-    )
-    expected_pages_val: int | None = (
-        int(pre_quality.get("pageCount"))
-        if pre_quality.get("pageCount") is not None
-        else None
-    )
-    saved_plans = (
-        _load_saved_plans_from_db(db_path, book_id_val, expected_pages_val)
-        if (not force and page_range is None)
-        else None
-    )
-    if saved_plans is not None and expected_pages_val is not None:
-        total_pages, plans = expected_pages_val, saved_plans
-    else:
-        total_pages, plans = plan_semantic_chunks(
-            pdf_path,
-            max_pages=max_pages,
-            overlap=overlap,
-            page_range=page_range,
-            fast_no_raster=isinstance(client, AutoDlOcrClient),
-        )
-
-    # Compute per-chunk precision payloads
-    chunk_payloads: list[dict[str, Any]] = []
-    for p in plans:
-        c_payload, _ = build_chunk_ocr_payload(
-            book_profile,
-            p.start_page,
-            p.end_page,
-            fallback_payload=effective_payload,
-            cli_extra=cli_extra_payload,
-            per_chunk_precision=per_chunk_precision,
-        )
-        chunk_payloads.append(c_payload)
-
-    _print_split_plan(pdf_path.name, total_pages, plans, chunk_payloads)
+        _print_split_plan(pdf_path.name, total_pages, plans, chunk_payloads)
 
     if dry_run:
         return {
@@ -733,6 +1114,10 @@ def scan_single_pdf(
             "outputDir": str(output_dir),
             "preQuality": {k: v for k, v in pre_quality.items() if k != "pages"},
             "effectivePayload": effective_payload,
+            "effectiveOcrPayload": effective_payload,
+            "totalPages": total_pages,
+            "chunkPlans": [p.to_dict() for p in plans],
+            "chunkPayloads": chunk_payloads,
             "plans": [
                 {**p.to_dict(), "chunkPayload": cp}
                 for p, cp in zip(plans, chunk_payloads, strict=True)
@@ -744,14 +1129,12 @@ def scan_single_pdf(
     sync_db_path = db_path if page_range is None else None
     if db_path is not None and page_range is not None:
         print("[提示] 指定了 --pages 局部页码测试，本次不回写 SQLite 整书完成状态。", flush=True)
+    if run_claim is not None:
+        RunStore(db_path).replace_plan(run_claim, [p.to_dict() for p in plans])
     if sync_db_path is not None:
         _sync_db_locked(
-            sync_db_path,
-            pdf_path.name,
-            status="scanning",
-            output_dir=str(output_dir),
-            plans=[p.to_dict() for p in plans],
-            last_error=None,
+            sync_db_path, pdf_path.name, status="scanning",
+            plans=[p.to_dict() for p in plans], last_error=None, run_claim=run_claim,
         )
     if isinstance(client, AutoDlOcrClient):
         # AutoDlOcrClient reads/crops page ranges directly from source PDF (zero chunk-PDF slicing stall!)
@@ -768,6 +1151,11 @@ def scan_single_pdf(
 
     manifest_path = output_dir / "manifest.json"
     manifest = {"chunks": {}} if force else _load_manifest(manifest_path)
+    meta = {**(run_meta or {}), "schemaVersion": 2,
+            "planFingerprint": plan_fingerprint([p.to_dict() for p in plans])}
+    if any(manifest.get(key) != value for key, value in meta.items()):
+        manifest = {**meta, "chunks": {}}
+    _save_manifest(manifest_path, manifest)
     zips_dir = output_dir / "zips"
     zips_dir.mkdir(parents=True, exist_ok=True)
     manifest_lock = threading.Lock()
@@ -790,7 +1178,7 @@ def scan_single_pdf(
                 manifest=manifest,
                 manifest_path=manifest_path,
                 manifest_lock=manifest_lock,
-                db_path=sync_db_path,
+                db_path=db_path,
                 poll_interval=poll_interval,
                 force=force,
                 auto_retry_repetition=auto_retry_repetition,
@@ -798,7 +1186,7 @@ def scan_single_pdf(
                 inflight_sem=inflight_sem,
                 submit_stagger=submit_stagger,
                 book_id=book_id_val,
-                stage_dir=stage_dir,
+                stage_dir=stage_dir, run_claim=run_claim, stage_meta=stage_meta,
             )
             results_by_index[idx] = (z_path, rec)
     else:
@@ -817,7 +1205,7 @@ def scan_single_pdf(
                     manifest=manifest,
                     manifest_path=manifest_path,
                     manifest_lock=manifest_lock,
-                    db_path=sync_db_path,
+                    db_path=db_path,
                     poll_interval=poll_interval,
                     force=force,
                     auto_retry_repetition=auto_retry_repetition,
@@ -825,7 +1213,7 @@ def scan_single_pdf(
                     inflight_sem=inflight_sem,
                     submit_stagger=submit_stagger,
                     book_id=book_id_val,
-                    stage_dir=stage_dir,
+                    stage_dir=stage_dir, run_claim=run_claim, stage_meta=stage_meta,
                 )
                 for plan, chunk_pdf, c_payload in zip(plans, chunk_pdf_paths, chunk_payloads, strict=True)
             ]
@@ -885,23 +1273,9 @@ def scan_single_pdf(
     chunks_dir = output_dir / "chunks"
     if delete_chunks_after_merge and chunks_dir.exists():
         shutil.rmtree(chunks_dir, ignore_errors=True)
-    _cleanup_remote_stage_async(stage_dir, book_id_val)
-
-    if sync_db_path is not None:
-        _sync_db_locked(
-            sync_db_path,
-            pdf_path.name,
-            status="done",
-            output_dir=str(output_dir),
-            merged_md_path=merge_info["documentMd"],
-            page_records=page_records,
-            total_merged_pages=merge_info["totalMergedPages"],
-            total_assets=merge_info["totalAssets"],
-            last_error=None,
-        )
-        if auto_export_index:
-            with _DB_WRITE_LOCK:
-                export_low_quality_pages_index(sync_db_path)
+    # The outer operation validates the source, publishes output, commits done,
+    # and only then schedules cleanup of the exact stage generation consumed.
+    final_report["_pageRecords"] = page_records
 
     print(
         f"[完成] {pdf_path.name} | 合并 {merge_info['totalMergedPages']} 页 | "
@@ -1078,14 +1452,19 @@ def main() -> int:
 
     is_multi = target_path.is_dir()
     book_id_by_path: dict[Path, int] = {}
+    initial_queue = True
 
     def _load_next_queue() -> list[Path]:
+        nonlocal initial_queue
+        if db_path is not None:
+            _retry_stage_cleanup_async(db_path)
         if is_multi and db_path is not None:
             statuses = ["pending", "scanning"]
+            if initial_queue:
+                statuses.append("done")
+            initial_queue = False
             if args.retry_failed:
                 statuses.append("failed")
-            if args.force:
-                statuses.append("done")
             if args.allow_reject:
                 statuses.append("review_needed")
             db_books = list_books_for_batch(
@@ -1204,6 +1583,15 @@ def main() -> int:
         )
         submit_stagger = _SubmitStagger(args.submit_stagger)
 
+    # Ignore volatile health telemetry such as inflight counts and GPU workers.
+    version_keys = {"model", "model_name", "model_version", "modelVersion", "pipeline_version", "pipelineVersion", "vlm_backend"}
+    client._scan_model_versions = sorted(
+        {config_fingerprint({k: v for k, v in health_data.items() if k in version_keys})
+         for _, health_data in healthy_nodes}
+    )
+    if db_path is not None:
+        _retry_stage_cleanup_async(db_path)
+
     batch_t0 = time.monotonic()
     stats_lock = threading.Lock()
     ok_count = 0
@@ -1222,13 +1610,6 @@ def main() -> int:
         if db_path is not None:
             with _DB_WRITE_LOCK:
                 book_profile = get_book_ocr_profile(db_path, pdf_file.name)
-            if book_profile is not None:
-                if not args.force and book_profile["status"] == "done":
-                    print(f"[{book_idx:03d}/{len(pdf_files):03d}] 已完成跳过: {pdf_file.name}", flush=True)
-                    with stats_lock:
-                        skip_count += 1
-                    return
-                book_extra = dict(book_profile["payload"])
         if pdf_file.name in profiles_by_name:
             prof = profiles_by_name[pdf_file.name]
             book_extra = {**(book_extra or {}), **dict(prof["payload"])}
@@ -1255,7 +1636,7 @@ def main() -> int:
             flush=True,
         )
         try:
-            scan_single_pdf(
+            result = scan_single_pdf(
                 client,
                 pdf_file,
                 out_dir,
@@ -1281,26 +1662,26 @@ def main() -> int:
                 auto_export_index=(not is_multi),
                 stage_dir=Path(args.stage_dir) if args.stage_dir else None,
             )
+            if result.get("skipped"):
+                with stats_lock:
+                    skip_count += 1
+                return
             should_export = False
             with stats_lock:
                 ok_count += 1
-                if is_multi and db_path is not None and not args.dry_run and (ok_count % export_every == 0):
+                if is_multi and db_path is not None and not args.dry_run and page_range is None and (ok_count % export_every == 0):
                     should_export = True
             if should_export and db_path is not None:
-                with _DB_WRITE_LOCK:
-                    export_low_quality_pages_index(db_path)
+                try:
+                    with _DB_WRITE_LOCK:
+                        export_low_quality_pages_index(db_path)
+                except Exception as exc:
+                    print(f"[索引导出待重试] {exc}", file=sys.stderr, flush=True)
         except Exception as exc:
             with stats_lock:
                 fail_count += 1
                 failed_books.append((pdf_file.name, str(exc)))
             print(f"[失败] {b_tag}{pdf_file.name}: {exc}", file=sys.stderr, flush=True)
-            if db_path is not None and not args.dry_run:
-                _sync_db_locked(
-                    db_path,
-                    pdf_file.name,
-                    status="failed",
-                    last_error=str(exc),
-                )
             if args.stop_on_error or not is_multi:
                 raise
 
@@ -1415,9 +1796,12 @@ def main() -> int:
         if not args.watch or not is_multi or db_path is None:
             break
 
-    if is_multi and db_path is not None and not args.dry_run and ok_count > 0:
-        with _DB_WRITE_LOCK:
-            export_low_quality_pages_index(db_path)
+    if is_multi and db_path is not None and not args.dry_run and page_range is None and ok_count > 0:
+        try:
+            with _DB_WRITE_LOCK:
+                export_low_quality_pages_index(db_path)
+        except Exception as exc:
+            print(f"[索引导出待重试] {exc}", file=sys.stderr, flush=True)
 
     batch_elapsed = time.monotonic() - batch_t0
     print(
