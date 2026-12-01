@@ -18,7 +18,7 @@ dependencies = [
 book-quality = "book_quality.cli:main"
 
 [tool.uv.build-backend]
-module-name = ["book_quality", "scan_core"]
+module-name = ["book_quality"]
 module-root = "src"
 
 [[tool.uv.index]]

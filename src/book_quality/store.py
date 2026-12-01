@@ -6,9 +6,6 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from scan_core.fingerprints import InputChangedError, file_fingerprint
-from scan_core.sqlite_db import connect, migrate_runtime_schema
-
 from book_quality.config import LOW_DPI_ISSUE_CODES, SEVERE_ISSUE_CODES, UNWARP_ISSUE_CODES
 from book_quality.discovery import DiscoveredBook
 from book_quality.page_ranges import format_page_ranges
@@ -16,9 +13,23 @@ from book_quality.rules import QualityDecision, compute_effective_payload
 
 DEFAULT_DB_PATH = Path("scan_state.db")
 
+
+def connect(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    """Open SQLite connection with consistent WAL, foreign-key, and timeout PRAGMAs."""
+    path = Path(db_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(path), timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode = WAL")
+    conn.execute("PRAGMA synchronous = NORMAL")
+    conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 30000")
+    conn.execute("PRAGMA temp_store = MEMORY")
+    return conn
+
+
 SCHEMA_SQL = """
 PRAGMA foreign_keys = ON;
-PRAGMA journal_mode = WAL;
 
 CREATE TABLE IF NOT EXISTS books (
     id                          INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -28,6 +39,8 @@ CREATE TABLE IF NOT EXISTS books (
     file_ext                    TEXT NOT NULL,
     file_size_bytes             INTEGER NOT NULL,
     file_size_mb                REAL NOT NULL,
+    file_mtime_ns               INTEGER,
+    precheck_policy_hash        TEXT,
 
     status                      TEXT NOT NULL DEFAULT 'pending',
     skip_reason                 TEXT,
@@ -157,6 +170,46 @@ CREATE TABLE IF NOT EXISTS scan_chunks (
     UNIQUE(book_id, chunk_index)
 );
 
+CREATE TABLE IF NOT EXISTS scan_pages (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id               INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    page_number           INTEGER NOT NULL,
+    chunk_index           INTEGER NOT NULL,
+    chunk_key             TEXT NOT NULL,
+    local_page_number     INTEGER NOT NULL,
+    page_md_path          TEXT NOT NULL,
+    merged_md_path        TEXT,
+    zip_path              TEXT,
+    ocr_char_count        INTEGER,
+    ocr_image_count       INTEGER,
+    ocr_is_empty          INTEGER NOT NULL DEFAULT 0,
+    ocr_garbled_ratio     REAL,
+    ocr_has_repetition    INTEGER NOT NULL DEFAULT 0,
+    ocr_has_broken_md     INTEGER NOT NULL DEFAULT 0,
+    ocr_avg_layout_score  REAL,
+    ocr_min_layout_score  REAL,
+    ocr_detected_angle    INTEGER,
+    ocr_issues_json       TEXT NOT NULL DEFAULT '[]',
+    has_ocr_issues        INTEGER NOT NULL DEFAULT 0,
+    updated_at            TEXT NOT NULL,
+    UNIQUE(book_id, page_number)
+);
+
+CREATE TABLE IF NOT EXISTS book_quality_alerts (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    book_id        INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+    file_name      TEXT NOT NULL,
+    stage          TEXT NOT NULL,
+    verdict        TEXT NOT NULL,
+    score          INTEGER,
+    chunk_index    INTEGER NOT NULL DEFAULT 0,
+    issue_code     TEXT NOT NULL,
+    affected_pages TEXT NOT NULL DEFAULT '-',
+    message        TEXT NOT NULL DEFAULT '',
+    updated_at     TEXT NOT NULL,
+    UNIQUE(book_id, stage, chunk_index, issue_code)
+);
+
 CREATE TABLE IF NOT EXISTS scan_events (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     book_id     INTEGER REFERENCES books(id) ON DELETE CASCADE,
@@ -172,7 +225,11 @@ CREATE INDEX IF NOT EXISTS idx_books_score ON books(pre_score);
 CREATE INDEX IF NOT EXISTS idx_issues_code ON book_precheck_issues(code);
 CREATE INDEX IF NOT EXISTS idx_issues_book ON book_precheck_issues(book_id);
 CREATE INDEX IF NOT EXISTS idx_sampled_book ON book_sampled_pages(book_id);
+CREATE INDEX IF NOT EXISTS idx_sampled_book_issues ON book_sampled_pages(book_id, has_issues, page_number);
+CREATE INDEX IF NOT EXISTS idx_sampled_book_verdict ON book_sampled_pages(book_id, page_verdict, page_number);
 CREATE INDEX IF NOT EXISTS idx_chunks_book_status ON scan_chunks(book_id, status);
+CREATE INDEX IF NOT EXISTS idx_scan_pages_book ON scan_pages(book_id);
+CREATE INDEX IF NOT EXISTS idx_scan_pages_issues ON scan_pages(book_id, has_ocr_issues);
 CREATE INDEX IF NOT EXISTS idx_events_book ON scan_events(book_id);
 
 CREATE VIEW IF NOT EXISTS v_flagged_books AS
@@ -215,11 +272,78 @@ SELECT
     COALESCE(SUM(failed_chunks), 0) AS failed_chunks
 FROM books
 GROUP BY status;
+
+CREATE VIEW IF NOT EXISTS v_problem_pages AS
+SELECT
+    p.book_id,
+    b.file_name,
+    b.page_count,
+    p.page_number,
+    p.page_type,
+    p.page_verdict,
+    p.effective_dpi,
+    p.sharpness_score,
+    p.contrast,
+    p.mean_brightness,
+    p.garbled_ratio,
+    p.need_unwarp,
+    p.need_min_pixels,
+    p.visual_ocr_only,
+    p.issues_json
+FROM book_sampled_pages p
+JOIN books b ON b.id = p.book_id
+WHERE p.has_issues = 1
+ORDER BY p.book_id ASC, p.page_number ASC;
+
+CREATE VIEW IF NOT EXISTS v_low_quality_pages AS
+SELECT
+    b.id AS book_id,
+    b.file_name,
+    b.file_path AS source_pdf_path,
+    b.status AS scan_status,
+    b.pre_verdict,
+    b.pre_score,
+    b.output_dir,
+    COALESCE(sp.merged_md_path, b.merged_md_path) AS merged_md_path,
+    p.page_number,
+    p.page_verdict AS pre_page_verdict,
+    p.has_issues AS has_pre_issues,
+    p.issues_json AS pre_issues_json,
+    p.effective_dpi,
+    p.sharpness_score,
+    p.contrast,
+    p.garbled_ratio AS pre_garbled_ratio,
+    p.is_blank AS pre_is_blank,
+    sp.chunk_key,
+    sp.local_page_number,
+    sp.page_md_path,
+    sp.zip_path,
+    sp.ocr_char_count,
+    sp.ocr_image_count,
+    sp.ocr_is_empty,
+    sp.ocr_garbled_ratio,
+    sp.ocr_has_repetition,
+    sp.ocr_has_broken_md,
+    sp.ocr_avg_layout_score,
+    sp.ocr_min_layout_score,
+    COALESCE(sp.ocr_issues_json, '[]') AS ocr_issues_json,
+    COALESCE(sp.has_ocr_issues, 0) AS has_ocr_issues
+FROM book_sampled_pages p
+JOIN books b ON b.id = p.book_id
+LEFT JOIN scan_pages sp ON sp.book_id = p.book_id AND sp.page_number = p.page_number
+WHERE p.has_issues = 1 OR COALESCE(sp.has_ocr_issues, 0) = 1;
 """
 
 
 def _now_iso() -> str:
     return datetime.now().strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def init_db(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
+    """Initialize database schema and return an open SQLite connection."""
+    store = QualityStore(db_path)
+    store.init_schema()
+    return store.connect()
 
 
 class QualityStore:
@@ -235,118 +359,67 @@ class QualityStore:
     def init_schema(self) -> None:
         conn = self.connect()
         try:
+            self._migrate_pre_schema(conn)
             conn.executescript(SCHEMA_SQL)
-            self._migrate_schema(conn)
             conn.commit()
-            migrate_runtime_schema(conn)
         finally:
             conn.close()
 
     @staticmethod
-    def _migrate_schema(conn: sqlite3.Connection) -> None:
-        """Idempotently add new page-level columns, indexes, and views to existing databases."""
-        book_cols = {r["name"] for r in conn.execute("PRAGMA table_info(books)")}
-        book_migrations = [
-            ("inspection_mode", "TEXT NOT NULL DEFAULT 'api_sample'"),
-            ("clean_pages", "INTEGER"),
-            ("warn_pages", "INTEGER"),
-            ("severe_pages", "INTEGER"),
-            ("problem_pages", "INTEGER"),
-            ("problem_page_ratio", "REAL"),
-            ("problem_page_ranges", "TEXT"),
-        ]
-        for col, col_def in book_migrations:
-            if col not in book_cols:
-                conn.execute(f"ALTER TABLE books ADD COLUMN {col} {col_def}")
-
-        page_cols = {r["name"] for r in conn.execute("PRAGMA table_info(book_sampled_pages)")}
-        page_migrations = [
-            ("page_verdict", "TEXT"),
-            ("has_issues", "INTEGER NOT NULL DEFAULT 0"),
-            ("need_unwarp", "INTEGER NOT NULL DEFAULT 0"),
-            ("need_min_pixels", "INTEGER NOT NULL DEFAULT 0"),
-            ("visual_ocr_only", "INTEGER NOT NULL DEFAULT 0"),
-        ]
-        for col, col_def in page_migrations:
-            if col not in page_cols:
-                conn.execute(f"ALTER TABLE book_sampled_pages ADD COLUMN {col} {col_def}")
-
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sampled_book_issues "
-            "ON book_sampled_pages(book_id, has_issues, page_number)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sampled_book_verdict "
-            "ON book_sampled_pages(book_id, page_verdict, page_number)"
-        )
-        conn.execute("DROP VIEW IF EXISTS v_problem_pages")
-        conn.execute(
-            """
-            CREATE VIEW v_problem_pages AS
-            SELECT
-                p.book_id,
-                b.file_name,
-                b.page_count,
-                p.page_number,
-                p.page_type,
-                p.page_verdict,
-                p.effective_dpi,
-                p.sharpness_score,
-                p.contrast,
-                p.mean_brightness,
-                p.garbled_ratio,
-                p.need_unwarp,
-                p.need_min_pixels,
-                p.visual_ocr_only,
-                p.issues_json
-            FROM book_sampled_pages p
-            JOIN books b ON b.id = p.book_id
-            WHERE p.has_issues = 1
-            ORDER BY p.book_id ASC, p.page_number ASC
-            """
-        )
+    def _migrate_pre_schema(conn: sqlite3.Connection) -> None:
+        """Add columns to pre-existing DBs before SCHEMA_SQL creates indexes/views referencing them."""
+        tables = {r["name"] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "books" in tables:
+            book_cols = {r["name"] for r in conn.execute("PRAGMA table_info(books)")}
+            for col, col_def in [
+                ("file_mtime_ns", "INTEGER"),
+                ("precheck_policy_hash", "TEXT"),
+                ("inspection_mode", "TEXT NOT NULL DEFAULT 'full_page'"),
+                ("clean_pages", "INTEGER"),
+                ("warn_pages", "INTEGER"),
+                ("severe_pages", "INTEGER"),
+                ("problem_pages", "INTEGER"),
+                ("problem_page_ratio", "REAL"),
+                ("problem_page_ranges", "TEXT"),
+            ]:
+                if col not in book_cols:
+                    conn.execute(f"ALTER TABLE books ADD COLUMN {col} {col_def}")
+        if "book_sampled_pages" in tables:
+            page_cols = {r["name"] for r in conn.execute("PRAGMA table_info(book_sampled_pages)")}
+            for col, col_def in [
+                ("page_verdict", "TEXT"),
+                ("has_issues", "INTEGER NOT NULL DEFAULT 0"),
+                ("need_unwarp", "INTEGER NOT NULL DEFAULT 0"),
+                ("need_min_pixels", "INTEGER NOT NULL DEFAULT 0"),
+                ("visual_ocr_only", "INTEGER NOT NULL DEFAULT 0"),
+            ]:
+                if col not in page_cols:
+                    conn.execute(f"ALTER TABLE book_sampled_pages ADD COLUMN {col} {col_def}")
 
     def is_up_to_date(
-        self, file_name: str, file_size_bytes: int, *,
-        source_fingerprint: str | None = None,
-        precheck_policy_fingerprint: str | None = None,
-        required_mode: str | None = None,
+        self,
+        file_name: str,
+        file_size_bytes: int,
+        *,
+        file_mtime_ns: int | None = None,
+        precheck_policy_hash: str | None = None,
+        required_mode: str | None = "full_page",
     ) -> sqlite3.Row | None:
-        """Only content- and policy-verified prechecks are reusable."""
+        """Return cached books row if size, mtime, policy hash, and mode match."""
         conn = self.connect()
         try:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                row = conn.execute("SELECT * FROM books WHERE file_name = ?", (file_name,)).fetchone()
-                if row is None:
-                    return None
-                if source_fingerprint and row["source_fingerprint"] != source_fingerprint:
-                    conn.execute(
-                        "UPDATE books SET input_changed = 1 WHERE id = ? "
-                        "AND (active_run_id IS NOT NULL OR status = 'scanning')",
-                        (row["id"],),
-                    )
-                if not source_fingerprint or not precheck_policy_fingerprint:
-                    return None
-                if (row["source_fingerprint"] != source_fingerprint
-                    or row["precheck_policy_fingerprint"] != precheck_policy_fingerprint
-                    or row["file_size_bytes"] != file_size_bytes
-                    or not row["pre_checked_at"]
-                    or (required_mode and row["inspection_mode"] != required_mode)):
-                    return None
-                return row
-        finally:
-            conn.close()
-
-    def mark_input_changed(self, file_name: str) -> None:
-        conn = self.connect()
-        try:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                conn.execute(
-                    "UPDATE books SET input_changed = 1 WHERE file_name = ? "
-                    "AND (active_run_id IS NOT NULL OR status = 'scanning')", (file_name,),
-                )
+            row = conn.execute("SELECT * FROM books WHERE file_name = ?", (file_name,)).fetchone()
+            if row is None or not precheck_policy_hash:
+                return None
+            if (
+                row["file_size_bytes"] != file_size_bytes
+                or (file_mtime_ns is not None and row["file_mtime_ns"] != file_mtime_ns)
+                or row["precheck_policy_hash"] != precheck_policy_hash
+                or not row["pre_checked_at"]
+                or (required_mode and row["inspection_mode"] != required_mode)
+            ):
+                return None
+            return row
         finally:
             conn.close()
 
@@ -374,25 +447,16 @@ class QualityStore:
         *,
         elapsed_sec: float | None = None,
         checked_at: str | None = None,
-        source_fingerprint: str | None = None,
-        precheck_policy_fingerprint: str | None = None,
+        file_mtime_ns: int | None = None,
+        precheck_policy_hash: str | None = None,
     ) -> int:
-        if source_fingerprint is not None:
-            try:
-                current = file_fingerprint(book.path)
-            except (OSError, InputChangedError):
-                self.mark_input_changed(book.name)
-                raise
-            if current != source_fingerprint:
-                self.mark_input_changed(book.name)
-                raise InputChangedError(f"Source changed during precheck: {book.path}")
         conn = self.connect()
         now = _now_iso()
         pre_checked_at = checked_at or now
         s = quality.get("summary") or {}
         raw_issues = quality.get("issues") or []
         raw_pages = quality.get("pages") or []
-        inspection_mode = quality.get("inspectionMode") or "api_sample"
+        inspection_mode = quality.get("inspectionMode") or "full_page"
         default_status = "review_needed" if quality.get("verdict") == "reject" else "pending"
 
         # Derive per-page verdict & flags uniformly for both full_page and api_sample modes
@@ -575,10 +639,11 @@ class QualityStore:
                 else:
                     book_id = int(existing["id"])
                     old_status = existing["status"]
-                    active = bool(existing["active_run_id"]) or old_status == "scanning"
-                    source_changed = bool(source_fingerprint and existing["source_fingerprint"]
-                                          and existing["source_fingerprint"] != source_fingerprint)
-                    if active:
+                    source_changed = (
+                        existing["file_size_bytes"] != book.size_bytes
+                        or (file_mtime_ns is not None and existing["file_mtime_ns"] != file_mtime_ns)
+                    )
+                    if old_status == "scanning":
                         new_status = old_status
                     elif source_changed or old_status in ("pending", "review_needed", "failed"):
                         new_status = default_status
@@ -604,7 +669,7 @@ class QualityStore:
                             is_flagged = ?, tags_json = ?, use_doc_orientation_classify = ?,
                             use_doc_unwarping = ?, min_pixels = ?, max_pixels = ?, visual_ocr_only = ?,
                             extra_ocr_payload_json = ?, effective_ocr_payload_json = ?, notes = ?,
-                            last_error = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN last_error ELSE NULL END, updated_at = ?
+                            last_error = CASE WHEN status = 'scanning' THEN last_error ELSE NULL END, updated_at = ?
                         WHERE id = ?
                         """,
                         (
@@ -658,11 +723,8 @@ class QualityStore:
                     )
 
                 conn.execute(
-                    "UPDATE books SET source_fingerprint = ?, precheck_policy_fingerprint = ?, "
-                    "input_changed = CASE WHEN (active_run_id IS NOT NULL OR status = 'scanning') "
-                    "AND (source_fingerprint IS NULL OR source_fingerprint != ?) THEN 1 ELSE input_changed END "
-                    "WHERE id = ?",
-                    (source_fingerprint, precheck_policy_fingerprint, source_fingerprint, book_id),
+                    "UPDATE books SET file_mtime_ns = ?, precheck_policy_hash = ? WHERE id = ?",
+                    (file_mtime_ns, precheck_policy_hash, book_id),
                 )
                 conn.execute("DELETE FROM book_precheck_issues WHERE book_id = ?", (book_id,))
                 if raw_issues:
@@ -742,8 +804,8 @@ class QualityStore:
                         """
                         UPDATE books SET
                             file_path = ?, file_size_bytes = ?, file_size_mb = ?,
-                            status = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN status ELSE 'failed' END,
-                            last_error = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN last_error ELSE ? END, is_flagged = 1, updated_at = ?
+                            status = CASE WHEN status = 'scanning' THEN status ELSE 'failed' END,
+                            last_error = CASE WHEN status = 'scanning' THEN last_error ELSE ? END, is_flagged = 1, updated_at = ?
                         WHERE id = ?
                         """,
                         (str(book.path), book.size_bytes, book.size_mb, error_msg, now, book_id),
@@ -802,7 +864,7 @@ class QualityStore:
                     """
                     UPDATE books SET
                         file_path = ?, file_ext = ?, file_size_bytes = ?, file_size_mb = ?,
-                        status = CASE WHEN active_run_id IS NOT NULL OR status = 'scanning' THEN status ELSE 'skipped' END,
+                        status = CASE WHEN status = 'scanning' THEN status ELSE 'skipped' END,
                         skip_reason = ?, notes = ?, updated_at = ?
                     WHERE id = ?
                     """,
@@ -891,7 +953,7 @@ class QualityStore:
 
             now = _now_iso()
             new_notes = row["notes"] if notes is None else notes
-            active = bool(row["active_run_id"]) or row["status"] == "scanning"
+            active = row["status"] == "scanning"
             new_status = row["status"] if status is None or active else status
             with conn:
                 conn.execute(
@@ -1059,23 +1121,24 @@ class QualityStore:
         finally:
             conn.close()
 
+    @staticmethod
+    def _find_book_row(conn: sqlite3.Connection, identifier: str) -> sqlite3.Row | None:
+        if identifier.isdigit():
+            row = conn.execute("SELECT * FROM books WHERE id = ?", (int(identifier),)).fetchone()
+            if row is not None:
+                return row
+        row = conn.execute("SELECT * FROM books WHERE file_name = ?", (identifier,)).fetchone()
+        if row is not None:
+            return row
+        return conn.execute(
+            "SELECT * FROM books WHERE file_name LIKE ? ORDER BY id LIMIT 1",
+            (f"%{identifier}%",),
+        ).fetchone()
+
     def get_book_detail(self, identifier: str) -> dict[str, Any] | None:
         conn = self.connect()
         try:
-            row = None
-            if identifier.isdigit():
-                row = conn.execute(
-                    "SELECT * FROM books WHERE id = ?", (int(identifier),)
-                ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM books WHERE file_name = ?", (identifier,)
-                ).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM books WHERE file_name LIKE ? ORDER BY id LIMIT 1",
-                    (f"%{identifier}%",),
-                ).fetchone()
+            row = self._find_book_row(conn, identifier)
             if row is None:
                 return None
 
@@ -1113,16 +1176,7 @@ class QualityStore:
         """Query per-page quality rows for a single book with optional filters."""
         conn = self.connect()
         try:
-            row = None
-            if identifier.isdigit():
-                row = conn.execute("SELECT * FROM books WHERE id = ?", (int(identifier),)).fetchone()
-            if row is None:
-                row = conn.execute("SELECT * FROM books WHERE file_name = ?", (identifier,)).fetchone()
-            if row is None:
-                row = conn.execute(
-                    "SELECT * FROM books WHERE file_name LIKE ? ORDER BY id LIMIT 1",
-                    (f"%{identifier}%",),
-                ).fetchone()
+            row = self._find_book_row(conn, identifier)
             if row is None:
                 return None
 

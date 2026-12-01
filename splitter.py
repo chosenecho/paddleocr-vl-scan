@@ -392,39 +392,3 @@ def plan_semantic_chunks(
             doc.close()
         PYMUPDF_LOCK.release()
 
-
-def materialize_chunk_pdfs(
-    pdf_path: str | Path,
-    plans: list[ChunkPlan],
-    chunks_dir: str | Path,
-    *,
-    force: bool = False,
-) -> list[Path]:
-    """Slice source PDF into per-chunk PDF files losslessly using PyMuPDF."""
-    out_dir = Path(chunks_dir)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    paths: list[Path] = []
-
-    with PYMUPDF_LOCK:
-        src = pymupdf.open(str(pdf_path))
-        try:
-            for plan in plans:
-                chunk_path = out_dir / (
-                    f"part_{plan.index:02d}_p{plan.start_page:04d}-{plan.end_page:04d}.pdf"
-                )
-                if force or not chunk_path.exists():
-                    dst = pymupdf.open()
-                    try:
-                        dst.insert_pdf(
-                            src,
-                            from_page=plan.start_page - 1,
-                            to_page=plan.end_page - 1,
-                        )
-                        dst.save(str(chunk_path), garbage=3, deflate=True)
-                    finally:
-                        dst.close()
-                paths.append(chunk_path)
-        finally:
-            src.close()
-
-    return paths

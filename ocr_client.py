@@ -18,10 +18,9 @@ import pymupdf
 import requests
 from requests.adapters import HTTPAdapter
 
+from book_quality.config import FORCED_DISABLED_OPTIONS, compute_effective_dpi
+from book_quality.local_inspector import _compute_garbled_ratio
 from splitter import ChunkPlan, PYMUPDF_LOCK
-
-from scan_core.models import FORCED_DISABLED_OPTIONS
-from scan_core.rendering import compute_effective_dpi
 
 _DOC_MD_RE = re.compile(r"^doc_(\d+)\.md$")
 _IMG_REF_RE = re.compile(
@@ -36,287 +35,31 @@ class ScanClientError(RuntimeError):
     """Raised when an API call or OCR job fails."""
 
 
-class PdOcrClient:
-    def __init__(
-        self,
-        base_url: str = "http://127.0.0.1:8000",
-        api_key: str | None = None,
-        timeout: float = 120.0,
-        max_retries: int = 3,
-        retry_backoff: float = 5.0,
-    ) -> None:
-        self.base_url = base_url.rstrip("/")
-        self.api_key = api_key
-        self.timeout = timeout
-        self.max_retries = max(1, int(max_retries))
-        self.retry_backoff = max(0.5, float(retry_backoff))
-        self._local = threading.local()
+def should_retry_repetition(ocr_quality: dict[str, Any], *, enabled: bool = True) -> bool:
+    """Return True when failed chunk quality reports a VLM repetition loop."""
+    if not enabled or ocr_quality.get("passed"):
+        return False
+    return any(
+        iss.get("code") == "REPETITION_LOOP_DETECTED"
+        for iss in (ocr_quality.get("issues") or [])
+        if isinstance(iss, dict)
+    )
 
-    @property
-    def session(self) -> requests.Session:
-        sess = getattr(self._local, "session", None)
-        if sess is None:
-            sess = requests.Session()
-            # Avoid keep-alive race with uvicorn's 5s default keep-alive timeout
-            sess.headers["Connection"] = "close"
-            if self.api_key:
-                sess.headers["X-API-Key"] = self.api_key
-            self._local.session = sess
-        return sess
 
-    def _get_with_retry(
-        self,
-        url: str,
-        *,
-        params: dict[str, Any] | None = None,
-        timeout: float | None = None,
-        context: str = "",
-    ) -> requests.Response:
-        last_exc: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                resp = self.session.get(
-                    url,
-                    params=params,
-                    timeout=timeout or self.timeout,
-                )
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    delay = self.retry_backoff * attempt
-                    print(
-                        f"[retry {attempt}/{self.max_retries}] {context} 网络异常: {exc}，{delay:.0f}s 后重试...",
-                        flush=True,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise ScanClientError(f"{context} failed after {attempt} attempts: {exc}") from exc
+def repetition_retry_payload(payload: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of OCR payload tuned to suppress repetition hallucinations."""
+    out = dict(payload)
+    out["repetitionPenalty"] = max(float(out.get("repetitionPenalty") or 1.0), 1.2)
+    out["temperature"] = min(float(out.get("temperature") or 0.1), 0.1)
+    return out
 
-            if resp.status_code in _TRANSIENT_HTTP_CODES and attempt < self.max_retries:
-                delay = self.retry_backoff * attempt
-                print(
-                    f"[retry {attempt}/{self.max_retries}] {context} HTTP {resp.status_code}，{delay:.0f}s 后重试...",
-                    flush=True,
-                )
-                time.sleep(delay)
-                continue
-            return resp
 
-        raise ScanClientError(f"{context} failed: {last_exc}")
-
-    def health(self) -> dict[str, Any]:
-        resp = self._get_with_retry(
-            f"{self.base_url}/health",
-            timeout=15,
-            context="health check",
-        )
-        resp.raise_for_status()
-        return resp.json()
-
-    def inspect_pdf_quality(
-        self,
-        pdf_path: str | Path,
-        quality_config: dict[str, Any] | None = None,
-    ) -> dict[str, Any]:
-        path = Path(pdf_path)
-        data: dict[str, str] = {}
-        if quality_config:
-            data["qualityConfig"] = json.dumps(quality_config, ensure_ascii=False)
-        with path.open("rb") as f:
-            resp = self.session.post(
-                f"{self.base_url}/api/v1/quality/pdf",
-                files={"file": (path.name, f, "application/pdf")},
-                data=data,
-                timeout=max(self.timeout, 180.0),
-            )
-        resp.raise_for_status()
-        return resp.json()
-
-    def submit_upload_job(
-        self,
-        pdf_path: str | Path,
-        *,
-        optional_payload: dict[str, Any] | None = None,
-        enable_quality_gate: bool = False,
-        quality_config: dict[str, Any] | None = None,
-        model: str | None = None,
-    ) -> dict[str, Any]:
-        path = Path(pdf_path)
-        merged_payload: dict[str, Any] = dict(optional_payload or {})
-        merged_payload.update(FORCED_DISABLED_OPTIONS)
-
-        form_data: dict[str, str] = {
-            "enableQualityGate": "true" if enable_quality_gate else "false",
-            "useChartRecognition": "false",
-            "optionalPayload": json.dumps(merged_payload, ensure_ascii=False),
-        }
-        if model:
-            form_data["model"] = model
-        if quality_config:
-            form_data["qualityConfig"] = json.dumps(quality_config, ensure_ascii=False)
-
-        last_exc: Exception | None = None
-        for attempt in range(1, self.max_retries + 1):
-            try:
-                with path.open("rb") as f:
-                    resp = self.session.post(
-                        f"{self.base_url}/api/v1/ocr/jobs/upload",
-                        files={"file": (path.name, f, "application/pdf")},
-                        data=form_data,
-                        timeout=max(self.timeout, 240.0),
-                    )
-            except requests.RequestException as exc:
-                last_exc = exc
-                if attempt < self.max_retries:
-                    delay = self.retry_backoff * attempt
-                    print(
-                        f"[retry {attempt}/{self.max_retries}] upload {path.name} 网络异常: {exc}，{delay:.0f}s 后重试...",
-                        flush=True,
-                    )
-                    time.sleep(delay)
-                    continue
-                raise ScanClientError(
-                    f"Upload failed for {path.name} after {attempt} attempts: {exc}"
-                ) from exc
-
-            if resp.status_code == 422:
-                raise ScanClientError(
-                    f"Upload rejected (HTTP 422) for {path.name}: {resp.text}"
-                )
-            if resp.status_code in _TRANSIENT_HTTP_CODES and attempt < self.max_retries:
-                delay = self.retry_backoff * attempt * 2
-                print(
-                    f"[retry {attempt}/{self.max_retries}] upload {path.name} HTTP {resp.status_code}，{delay:.0f}s 后重试...",
-                    flush=True,
-                )
-                time.sleep(delay)
-                continue
-            if not resp.ok:
-                raise ScanClientError(
-                    f"Upload failed (HTTP {resp.status_code}) for {path.name}: {resp.text}"
-                )
-            return resp.json()
-
-        raise ScanClientError(f"Upload failed for {path.name}: {last_exc}")
-
-    def get_job_status(self, job_id: str) -> dict[str, Any]:
-        resp = self._get_with_retry(
-            f"{self.base_url}/api/v1/ocr/jobs/{job_id}",
-            timeout=30,
-            context=f"status {job_id}",
-        )
-        if not resp.ok:
-            raise ScanClientError(
-                f"Status query failed (HTTP {resp.status_code}) for job {job_id}: {resp.text}"
-            )
-        return resp.json()
-
-    def poll_until_done(
-        self,
-        job_id: str,
-        *,
-        poll_interval: float = 5.0,
-        max_wait_seconds: float = 3600.0,
-        label: str = "",
-        max_consecutive_errors: int = 8,
-    ) -> dict[str, Any]:
-        deadline = time.monotonic() + max_wait_seconds
-        last_progress_str = ""
-        prefix = f"[{label}] " if label else ""
-        consecutive_errors = 0
-
-        while True:
-            try:
-                status = self.get_job_status(job_id)
-                consecutive_errors = 0
-            except ScanClientError as exc:
-                consecutive_errors += 1
-                if consecutive_errors >= max_consecutive_errors or time.monotonic() >= deadline:
-                    raise
-                wait_s = min(30.0, poll_interval * consecutive_errors)
-                print(
-                    f"{prefix}job={job_id} 轮询异常({consecutive_errors}/{max_consecutive_errors}): {exc}，{wait_s:.0f}s 后继续轮询...",
-                    flush=True,
-                )
-                time.sleep(wait_s)
-                continue
-
-            state = status.get("state", "unknown")
-            progress = status.get("extractProgress") or {}
-            extracted = progress.get("extractedPages")
-            total = progress.get("totalPages")
-            prog_str = (
-                f"{state} ({extracted}/{total} pages)"
-                if extracted is not None and total is not None
-                else state
-            )
-            if prog_str != last_progress_str:
-                print(f"{prefix}job={job_id} -> {prog_str}", flush=True)
-                last_progress_str = prog_str
-
-            if state == "done":
-                return status
-            if state == "failed":
-                raise ScanClientError(
-                    f"{prefix}OCR job {job_id} failed: {status.get('errorMsg')}"
-                )
-            if time.monotonic() >= deadline:
-                raise ScanClientError(
-                    f"{prefix}Timed out waiting for OCR job {job_id} after {max_wait_seconds:.0f}s."
-                )
-            time.sleep(poll_interval)
-
-    def get_job_quality(self, job_id: str) -> dict[str, Any]:
-        resp = self._get_with_retry(
-            f"{self.base_url}/api/v1/ocr/jobs/{job_id}/quality",
-            timeout=self.timeout,
-            context=f"quality {job_id}",
-        )
-        if not resp.ok:
-            raise ScanClientError(
-                f"Quality check failed (HTTP {resp.status_code}) for job {job_id}: {resp.text}"
-            )
-        return resp.json()
-
-    def download_zip(
-        self,
-        job_id: str,
-        save_path: str | Path,
-        *,
-        include_merged_md: bool = True,
-        include_output_images: bool = False,
-        include_quality_report: bool = True,
-    ) -> dict[str, str]:
-        resp = self._get_with_retry(
-            f"{self.base_url}/api/v1/ocr/jobs/{job_id}/download",
-            params={
-                "format": "zip",
-                "include_merged_md": "true" if include_merged_md else "false",
-                "include_output_images": "true" if include_output_images else "false",
-                "include_quality_report": "true" if include_quality_report else "false",
-            },
-            timeout=max(self.timeout, 300.0),
-            context=f"download {job_id}",
-        )
-        if not resp.ok:
-            raise ScanClientError(
-                f"Download failed (HTTP {resp.status_code}) for job {job_id}: {resp.text}"
-            )
-        out = Path(save_path)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        tmp = out.with_suffix(out.suffix + ".tmp")
-        tmp.write_bytes(resp.content)
-        if not zipfile.is_zipfile(tmp):
-            tmp.unlink(missing_ok=True)
-            raise ScanClientError(
-                f"Downloaded payload for job {job_id} is not a valid ZIP archive ({len(resp.content)} bytes)."
-            )
-        tmp.replace(out)
-        return {
-            "score": resp.headers.get("X-OCR-Quality-Score", ""),
-            "verdict": resp.headers.get("X-OCR-Quality-Verdict", ""),
-            "passed": resp.headers.get("X-OCR-Quality-Passed", ""),
-        }
+def is_better_quality(candidate: dict[str, Any], baseline: dict[str, Any]) -> bool:
+    """True if candidate quality beats baseline on (passed, score)."""
+    return (bool(candidate.get("passed")), int(candidate.get("score") or 0)) > (
+        bool(baseline.get("passed")),
+        int(baseline.get("score") or 0),
+    )
 
 
 def build_effective_ocr_payload(
@@ -539,28 +282,6 @@ _MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\([^)]*\)")
 _HTML_IMG_TAG_RE = re.compile(r"<img\b[^>]*>", re.IGNORECASE)
 _REPEATED_PHRASE_RE = re.compile(r"([^\s|─\-=_.*#]{6,80}?)\1{4,}")
 _DECORATIVE_LINE_RE = re.compile(r"^[\s\-=_*|.:#+~`]+$")
-
-
-def _compute_garbled_ratio(text: str) -> tuple[int, float]:
-    """Return (non_whitespace_count, garbled_ratio), matching pd_ocr quality_service."""
-    stripped = "".join(ch for ch in text if not ch.isspace())
-    total = len(stripped)
-    if total == 0:
-        return 0, 0.0
-
-    bad = 0
-    for ch in stripped:
-        code = ord(ch)
-        if (
-            ch == "\ufffd"
-            or (0xE000 <= code <= 0xF8FF)
-            or (0xF0000 <= code <= 0xFFFFD)
-            or (0x100000 <= code <= 0x10FFFD)
-            or code < 32
-            or code == 127
-        ):
-            bad += 1
-    return total, round(bad / total, 4)
 
 
 def _detect_repetition_loop(text: str) -> bool:

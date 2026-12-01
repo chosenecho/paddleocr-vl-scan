@@ -4,10 +4,30 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from scan_core.models import FORCED_DISABLED_OPTIONS
+FORCED_DISABLED_OPTIONS: dict[str, bool] = {
+    "useSealRecognition": False,
+    "useChartRecognition": False,
+}
 
 # Bump whenever local inspection or parameter-tagging semantics change.
 PRECHECK_RULES_VERSION = "2"
+
+
+def compute_effective_dpi(
+    width_pt: float,
+    height_pt: float,
+    target_dpi: int,
+    max_long_edge: int,
+    min_long_edge: int = 1500,
+) -> int:
+    """Compute render DPI keeping the long pixel edge within [min_long_edge, max_long_edge]."""
+    long_edge_in = max(float(width_pt), float(height_pt), 1.0) / 72.0
+    eff = float(target_dpi)
+    if min_long_edge > 0:
+        eff = max(eff, min_long_edge / long_edge_in)
+    if max_long_edge > 0:
+        eff = min(eff, max_long_edge / long_edge_in)
+    return max(12, min(6000, int(round(eff))))
 
 # Issue codes that warrant enabling geometric unwarping
 UNWARP_ISSUE_CODES: frozenset[str] = frozenset(
@@ -57,7 +77,7 @@ class QualityPolicy:
     enable_orientation_for_non_native: bool = True
     force_both_unwarp_and_min_pixels_on_flagged: bool = False
 
-    def to_api_quality_config(self) -> dict[str, Any] | None:
+    def to_quality_config(self) -> dict[str, Any] | None:
         mapping = {
             "maxPages": self.max_pages,
             "maxSamplePages": self.max_sample_pages,
@@ -77,13 +97,9 @@ class QualityPolicy:
 class PipelineConfig:
     """Configuration for a quality pipeline execution."""
 
-    base_url: str = "http://127.0.0.1:8000"
-    api_key: str | None = None
-    timeout: float = 300.0
     db_path: Path = Path("scan_state.db")
     output_dir: Path = Path("output")
     profiles_json_path: Path = Path("scan_profiles.json")
     force_recheck: bool = False
-    inspection_mode: str = "full_page"  # "full_page" | "api_sample"
     workers: int = 8
     policy: QualityPolicy = field(default_factory=QualityPolicy)

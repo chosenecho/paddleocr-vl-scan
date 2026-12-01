@@ -3,8 +3,11 @@ from __future__ import annotations
 import argparse
 from collections import deque
 import io
+import json
 import os
+import posixpath
 import queue
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -19,11 +22,10 @@ from typing import Any
 
 import pymupdf
 
-from scan_core.fingerprints import file_fingerprint
-from scan_core.rendering import compute_effective_dpi
-from scan_core.sqlite_db import connect
-from scan_core.staging import (StageStore, load_stage, remote_command,
-                               stage_render_fingerprint, RENDER_RULE_VERSION)
+from book_quality.config import compute_effective_dpi
+from book_quality.store import connect
+
+RENDER_RULE_VERSION = 1
 
 
 def _resolve_ssh_bin() -> str:
@@ -44,6 +46,45 @@ def _compute_effective_dpi(
     return compute_effective_dpi(rect.width, rect.height, target_dpi, max_long_edge, min_long_edge)
 
 
+def _stage_marker_path(stage_dir: Path, book_id: int) -> Path:
+    return stage_dir / f"book_{book_id:03d}.json"
+
+
+def _remote_book_dir(remote_root: str, book_id: int) -> str:
+    return posixpath.join(remote_root.rstrip("/"), f"book_{book_id:03d}")
+
+
+def _remote_swap_cmd(remote_dir: str) -> str:
+    """Extract a streamed tar into a temp dir on the remote NVMe and swap atomically."""
+    q_dir = shlex.quote(remote_dir)
+    q_tmp = shlex.quote(f"{remote_dir}.tmp")
+    parent = shlex.quote(posixpath.dirname(remote_dir))
+    return (
+        f"set -e; mkdir -p {parent}; rm -rf {q_tmp}; mkdir -p {q_tmp}; "
+        f"tar -xf - -C {q_tmp}; rm -rf {q_dir}; mv {q_tmp} {q_dir}"
+    )
+
+
+def _render_config(
+    *,
+    render_dpi: int,
+    max_long_edge: int,
+    jpeg_quality: int,
+    grayscale: bool,
+    hi_res_pages: set[int] | list[int],
+    book_min_pixels: bool,
+) -> dict[str, Any]:
+    return {
+        "renderRuleVersion": RENDER_RULE_VERSION,
+        "renderDpi": int(render_dpi),
+        "maxLongEdge": int(max_long_edge),
+        "jpegQuality": int(jpeg_quality),
+        "grayscale": bool(grayscale),
+        "hiResPages": sorted(int(p) for p in hi_res_pages),
+        "bookMinPixels": bool(book_min_pixels),
+    }
+
+
 def _load_books_to_stage(
     db_path: Path,
     target_dir: Path,
@@ -53,31 +94,23 @@ def _load_books_to_stage(
 ) -> list[dict[str, Any]]:
     conn = connect(db_path)
     try:
-        conn.execute('BEGIN')  # Book provenance and sampled-page flags share one read snapshot.
         placeholders = ",".join("?" for _ in statuses)
         rows = conn.execute(
             f"""
-            SELECT id, file_name, file_path, status, page_count, file_size_bytes, min_pixels,
-                   source_fingerprint, precheck_policy_fingerprint, input_changed
+            SELECT id, file_name, file_path, status, page_count, file_size_bytes, file_mtime_ns, min_pixels
             FROM books
             WHERE file_ext = '.pdf' AND status IN ({placeholders})
-              AND (? IS NULL OR id=?)
+              AND (? IS NULL OR id = ?)
             ORDER BY CASE WHEN status = 'scanning' THEN 0 WHEN status = 'pending' THEN 1 WHEN status = 'failed' THEN 2 ELSE 3 END, id ASC
             """,
             (*statuses, book_id, book_id),
         ).fetchall()
 
-        # Fetch per-page low-DPI flags so pre-uploaded JPEGs match AutoDlOcrClient's 180 DPI boost
         hi_res_pages_by_book: dict[int, set[int]] = {}
         try:
-            pq_rows = conn.execute(
-                """
-                SELECT book_id, page_number
-                FROM book_sampled_pages
-                WHERE effective_dpi IS NOT NULL AND effective_dpi < 120.0
-                """
-            ).fetchall()
-            for r in pq_rows:
+            for r in conn.execute(
+                "SELECT book_id, page_number FROM book_sampled_pages WHERE effective_dpi IS NOT NULL AND effective_dpi < 120.0"
+            ).fetchall():
                 hi_res_pages_by_book.setdefault(int(r["book_id"]), set()).add(int(r["page_number"]))
         except sqlite3.OperationalError:
             pass
@@ -93,34 +126,20 @@ def _load_books_to_stage(
         rp = p.resolve()
         if target_resolved not in rp.parents and rp.parent != target_resolved:
             continue
-        bid = int(r["id"])
-        reason = None
-        source_fp = None
-        if not r['precheck_policy_fingerprint']:
-            reason = '缺少预检策略指纹'
-        elif r['input_changed']:
-            reason = '来源已标记变更'
-        elif not r['source_fingerprint']:
-            reason = '缺少预检来源指纹'
-        else:
-            try:
-                source_fp = file_fingerprint(p)
-                if source_fp != r['source_fingerprint']:
-                    reason = '当前内容与预检来源指纹不一致'
-            except (OSError, RuntimeError) as exc:
-                reason = f'来源读取失败: {exc}'
-        if reason:
-            print(f'[预上传等待预检] B{bid:03d}: {reason}', flush=True)
+        try:
+            st = p.stat()
+        except OSError:
             continue
+        bid = int(r["id"])
         books.append(
             {
                 "bookId": bid,
-                "sourceFingerprint": source_fp,
                 "fileName": r["file_name"],
                 "filePath": p,
                 "status": r["status"],
                 "pageCount": int(r["page_count"] or 0),
-                "fileSizeBytes": int(r["file_size_bytes"] or 0),
+                "fileSizeBytes": int(st.st_size),
+                "fileMtimeNs": int(st.st_mtime_ns),
                 "bookMinPixels": r["min_pixels"] is not None,
                 "hiResPages": hi_res_pages_by_book.get(bid, set()),
             }
@@ -135,6 +154,33 @@ def _is_book_done(db_path: Path, book_id: int) -> bool:
         return bool(row and row[0] == "done")
     finally:
         conn.close()
+
+
+def _needs_upload(
+    stage_dir: Path,
+    book: dict[str, Any],
+    render_cfg: dict[str, Any],
+    valid_endpoints: set[str],
+) -> bool:
+    marker_path = _stage_marker_path(stage_dir, int(book["bookId"]))
+    if not marker_path.is_file():
+        return True
+    try:
+        meta = json.loads(marker_path.read_text(encoding="utf-8"))
+    except Exception:
+        return True
+    return not (
+        meta.get("fileSizeBytes") == book["fileSizeBytes"]
+        and meta.get("fileMtimeNs") == book["fileMtimeNs"]
+        and meta.get("renderRuleVersion") == RENDER_RULE_VERSION
+        and meta.get("renderDpi") == render_cfg["renderDpi"]
+        and meta.get("maxLongEdge") == render_cfg["maxLongEdge"]
+        and meta.get("jpegQuality") == render_cfg["jpegQuality"]
+        and meta.get("grayscale") == render_cfg["grayscale"]
+        and meta.get("hiResPages") == render_cfg["hiResPages"]
+        and meta.get("bookMinPixels") == render_cfg["bookMinPixels"]
+        and str(meta.get("endpoint") or "").rstrip("/") in valid_endpoints
+    )
 
 
 def _get_pdf_page_count(pdf_path_str: str) -> int:
@@ -233,14 +279,12 @@ def _stage_one_book(
     grayscale: bool,
     render_workers: int,
     render_pool: _RenderPool,
-    stage_store: StageStore,
-    claim: dict[str, Any],
 ) -> dict[str, Any]:
     t0 = time.monotonic()
-    bid = book["bookId"]
+    bid = int(book["bookId"])
     pdf_path: Path = book["filePath"]
     pdf_path_str = str(pdf_path)
-    remote_dir = claim['remote_dir']
+    remote_dir = _remote_book_dir(remote_root, bid)
 
     pool_ref, count_fut = render_pool.submit(_get_pdf_page_count, pdf_path_str)
     try:
@@ -249,11 +293,8 @@ def _stage_one_book(
         render_pool.reset(pool_ref)
         raise
 
-    # Slice into small batches so multi-threaded rendering pipelines smoothly into the SSH tar stream
     batch_sz = 12
     page_batches = [list(range(i, min(i + batch_sz, total_pages))) for i in range(0, total_pages, batch_sz)]
-
-    remote_cmd = remote_command(remote_dir)
     proc = subprocess.Popen(
         [
             _resolve_ssh_bin(),
@@ -267,7 +308,7 @@ def _stage_one_book(
             "-o",
             "ServerAliveCountMax=3",
             ssh_host,
-            remote_cmd,
+            _remote_swap_cmd(remote_dir),
         ],
         stdin=subprocess.PIPE,
         stdout=subprocess.DEVNULL,
@@ -333,28 +374,35 @@ def _stage_one_book(
             pass
         raise
 
+    st_now = pdf_path.stat()
+    if st_now.st_size != book["fileSizeBytes"] or st_now.st_mtime_ns != book["fileMtimeNs"]:
+        raise RuntimeError(f"source file modified during staging: {pdf_path}")
+
     meta = {
         "bookId": bid,
         "fileName": book["fileName"],
+        "fileSizeBytes": book["fileSizeBytes"],
+        "fileMtimeNs": book["fileMtimeNs"],
         "sshHost": ssh_host,
         "endpoint": endpoint.rstrip("/"),
         "remoteDir": remote_dir,
         "pageCount": total_pages,
         "uploadBytes": total_bytes,
-        "renderDpi": render_dpi,
-        "maxLongEdge": max_long_edge,
-        "hiResPages": sorted(book['hiResPages']),
-        "bookMinPixels": bool(book['bookMinPixels']),
-        "renderRuleVersion": RENDER_RULE_VERSION,
-        "jpegQuality": jpeg_quality,
-        "grayscale": grayscale,
         "stagedAt": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "dims": dims,
+        **_render_config(
+            render_dpi=render_dpi,
+            max_long_edge=max_long_edge,
+            jpeg_quality=jpeg_quality,
+            grayscale=grayscale,
+            hi_res_pages=book["hiResPages"],
+            book_min_pixels=book["bookMinPixels"],
+        ),
     }
-    # Validate the input snapshot again before publishing anything consumable.
-    if file_fingerprint(pdf_path) != claim['source_fingerprint']:
-        raise RuntimeError('source changed during staging')
-    stage_store.ready(claim, meta)
+    marker = _stage_marker_path(stage_dir, bid)
+    tmp_marker = marker.with_suffix(".json.tmp")
+    tmp_marker.write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+    tmp_marker.replace(marker)
 
     elapsed = max(0.01, time.monotonic() - t0)
     return {
@@ -385,7 +433,7 @@ def _parse_nodes(raw: str) -> list[tuple[str, str]]:
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="持续并行预上传工具：本地渲染压缩 JPEG 并通过二进制 tar|ssh 流水线预存至多台 AutoDL NVMe"
+        description="持续并行预上传工具：本地渲染压缩 JPEG 并通过 tar|ssh 预存至 AutoDL NVMe"
     )
     parser.add_argument("target", help="书籍文件夹路径")
     parser.add_argument("--db", default="scan_state.db", help="SQLite 状态库路径")
@@ -401,14 +449,15 @@ def main() -> int:
     parser.add_argument("--jpeg-quality", type=int, default=75)
     parser.add_argument("--render-color", action="store_true")
     parser.add_argument("--render-workers", type=int, default=4, help="每个上传线程内部的 PyMuPDF 渲染并发数")
-    parser.add_argument("--max-staged-per-node", type=int, default=25, help="单节点最大未消费暂存书数（防止占满磁盘）")
-    parser.add_argument("--include-scanning", action="store_true", help="也包含 status=scanning 的书（默认优先 pending/failed）")
-    parser.add_argument("--watch", action="store_true", help="持续监听 DB 新增的待扫书籍（配合 book-quality 并发质检）")
-    parser.add_argument("--watch-poll-sec", type=float, default=15.0, help="--watch 轮询间隔秒数（默认 15s）")
-    parser.add_argument("--watch-idle-sec", type=float, default=600.0, help="--watch 连续无新书退出等待秒数（默认 600s）")
+    parser.add_argument("--max-staged-per-node", type=int, default=25, help="单节点最大未消费暂存书数")
+    parser.add_argument("--include-scanning", action="store_true", help="也包含 status=scanning 的书")
+    parser.add_argument("--watch", action="store_true", help="持续监听 DB 新增待扫书籍")
+    parser.add_argument("--watch-poll-sec", type=float, default=15.0)
+    parser.add_argument("--watch-idle-sec", type=float, default=600.0)
     args = parser.parse_args()
 
     nodes = _parse_nodes(args.nodes)
+    valid_endpoints = {ep for _, ep in nodes}
     db_path = Path(args.db)
     target_dir = Path(args.target)
     stage_dir = Path(args.stage_dir)
@@ -417,9 +466,8 @@ def main() -> int:
     statuses = ("pending", "failed", "scanning") if args.include_scanning else ("pending", "failed")
     node_queues: dict[str, queue.Queue[dict[str, Any]]] = {h: queue.Queue() for h, _ in nodes}
     node_pages: dict[str, int] = {h: 0 for h, _ in nodes}
-    enqueued_ids: set[int] = set()  # queued or inflight only, never a permanent seen set
+    enqueued_ids: set[int] = set()
     queue_lock = threading.Lock()
-    stage_store = StageStore(db_path)
     feeder_done = threading.Event()
     total_enqueued = 0
 
@@ -429,24 +477,23 @@ def main() -> int:
         added = 0
         for b in books:
             bid = b["bookId"]
-            with queue_lock:
-                if bid in enqueued_ids:
-                    continue
-            b['renderFingerprint'] = stage_render_fingerprint(
-                render_dpi=args.render_dpi, max_long_edge=args.max_long_edge,
-                jpeg_quality=args.jpeg_quality, grayscale=not args.render_color,
-                hi_res_pages=b['hiResPages'], book_min_pixels=b['bookMinPixels'],
+            rcfg = _render_config(
+                render_dpi=args.render_dpi,
+                max_long_edge=args.max_long_edge,
+                jpeg_quality=args.jpeg_quality,
+                grayscale=not args.render_color,
+                hi_res_pages=b["hiResPages"],
+                book_min_pixels=b["bookMinPixels"],
             )
             with queue_lock:
                 if bid in enqueued_ids:
                     continue
-                best_host = min(node_pages, key=lambda h: node_pages[h])
-                if not stage_store.needs_upload(stage_dir, bid, b['sourceFingerprint'],
-                                                b['renderFingerprint'], [ep for _, ep in nodes]):
+                if not _needs_upload(stage_dir, b, rcfg, valid_endpoints):
                     continue
+                best_host = min(node_pages, key=lambda h: node_pages[h])
                 enqueued_ids.add(bid)
                 node_queues[best_host].put(b)
-                node_pages[best_host] += max(1, b['pageCount'])
+                node_pages[best_host] += max(1, b["pageCount"])
                 added += 1
                 total_enqueued += 1
         return added
@@ -454,17 +501,13 @@ def main() -> int:
     initial_added = _enqueue_new_books()
     print(
         f"[预上传启动] 节点={len(nodes)} ({', '.join(h for h, _ in nodes)}) | "
-        f"首批待上传={initial_added} 本 ({sum(node_pages.values())} 页) | watch={args.watch} | "
-        f"remote={args.remote_root}",
+        f"首批待上传={initial_added} 本 ({sum(node_pages.values())} 页) | watch={args.watch} | remote={args.remote_root}",
         flush=True,
     )
-    for h, _ in nodes:
-        print(f"  -> {h}: 初始分配 {node_queues[h].qsize()} 本 ({node_pages[h]} 页)", flush=True)
-
     if not args.watch:
         feeder_done.set()
         if initial_added == 0:
-            print("[预上传结束] 没有可上传任务；等待预检的书籍及原因见上方记录。", flush=True)
+            print("[预上传结束] 没有可上传任务。", flush=True)
             return 0
     else:
         def _feeder() -> None:
@@ -478,14 +521,8 @@ def main() -> int:
                     n_new = 0
                 if n_new > 0:
                     last_new_ts = time.monotonic()
-                    print(
-                        f"[预上传监听] 发现新增待扫书 +{n_new} 本（累计入队 {total_enqueued} 本）",
-                        flush=True,
-                    )
-                elif (
-                    not enqueued_ids
-                    and (time.monotonic() - last_new_ts) >= args.watch_idle_sec
-                ):
+                    print(f"[预上传监听] 新增 +{n_new} 本（累计 {total_enqueued} 本）", flush=True)
+                elif not enqueued_ids and (time.monotonic() - last_new_ts) >= args.watch_idle_sec:
                     feeder_done.set()
                     return
 
@@ -497,16 +534,13 @@ def main() -> int:
     total_up_bytes = 0
     total_raw_bytes = 0
     t_all = time.monotonic()
-    pool_workers = max(2, min(6, max(1, args.render_workers) * len(nodes)))
-    render_pool = _RenderPool(max_workers=pool_workers)
+    render_pool = _RenderPool(max_workers=max(2, min(6, max(1, args.render_workers) * len(nodes))))
 
     def _count_staged_for_host(ssh_host: str) -> int:
         cnt = 0
         for p in stage_dir.glob("book_*.json"):
             try:
-                bid = int(p.stem.split('_', 1)[1])
-                marker = load_stage(stage_dir, bid)
-                if marker and marker.get('sshHost') == ssh_host:
+                if json.loads(p.read_text(encoding="utf-8")).get("sshHost") == ssh_host:
                     cnt += 1
             except Exception:
                 pass
@@ -522,79 +556,47 @@ def main() -> int:
                 if feeder_done.is_set():
                     break
                 continue
-
             bid = book["bookId"]
-            claim = None
-            heartbeat_stop = threading.Event()
-            heartbeat_thread = None
             try:
-                if _is_book_done(db_path, bid):
-                    continue
                 while args.max_staged_per_node > 0 and _count_staged_for_host(ssh_host) >= args.max_staged_per_node:
-                    time.sleep(5.0)
                     if _is_book_done(db_path, bid):
                         break
+                    time.sleep(5.0)
                 if _is_book_done(db_path, bid):
                     continue
-                # Queue waits can outlive a recheck or source replacement. Reload the
-                # path, provenance and page flags together immediately before claiming.
-                current = _load_books_to_stage(db_path, target_dir, statuses=statuses, book_id=bid)
-                if not current:
+                fresh = _load_books_to_stage(db_path, target_dir, statuses=statuses, book_id=bid)
+                if not fresh:
                     continue
-                fresh = current[0]
-                fresh['renderFingerprint'] = stage_render_fingerprint(
-                    render_dpi=args.render_dpi, max_long_edge=args.max_long_edge,
-                    jpeg_quality=args.jpeg_quality, grayscale=not args.render_color,
-                    hi_res_pages=fresh['hiResPages'], book_min_pixels=fresh['bookMinPixels'])
-                queued_pages = book['pageCount']
-                book = {**fresh, 'pageCount': queued_pages}  # Preserve queue accounting.
-                claim = stage_store.claim(bid, book['sourceFingerprint'], book['renderFingerprint'],
-                                          endpoint, args.remote_root, stage_dir, ssh_host=ssh_host)
-                if claim is None:
-                    continue
-
-                def heartbeat(stage_claim=claim, stop=heartbeat_stop) -> None:
-                    while not stop.wait(20):
-                        try:
-                            if not stage_store.renew_lease(stage_claim):
-                                return
-                        except Exception:
-                            return  # ready() rejects expired/lost ownership even after heartbeat failure.
-
-                heartbeat_thread = threading.Thread(target=heartbeat, name=f'stage-lease-{bid}', daemon=True)
-                heartbeat_thread.start()
+                book_cur = {**fresh[0], "pageCount": book["pageCount"]}
                 info = _stage_one_book(
-                    book, ssh_host=ssh_host, endpoint=endpoint,
-                    remote_root=args.remote_root, stage_dir=stage_dir,
-                    render_dpi=args.render_dpi, max_long_edge=args.max_long_edge,
-                    jpeg_quality=args.jpeg_quality, grayscale=not args.render_color,
-                    render_workers=args.render_workers, render_pool=render_pool,
-                    stage_store=stage_store, claim=claim,
+                    book_cur,
+                    ssh_host=ssh_host,
+                    endpoint=endpoint,
+                    remote_root=args.remote_root,
+                    stage_dir=stage_dir,
+                    render_dpi=args.render_dpi,
+                    max_long_edge=args.max_long_edge,
+                    jpeg_quality=args.jpeg_quality,
+                    grayscale=not args.render_color,
+                    render_workers=args.render_workers,
+                    render_pool=render_pool,
                 )
                 with lock:
                     done_cnt += 1
-                    total_up_bytes += info['uploadBytes']
-                    total_raw_bytes += info['rawBytes']
+                    total_up_bytes += info["uploadBytes"]
+                    total_raw_bytes += info["rawBytes"]
                 print(f"[预上传完成] B{bid:03d} -> {ssh_host} | {info['pages']}页 | {book['fileName'][:36]}", flush=True)
             except Exception as exc:
-                if claim is not None:
-                    stage_store.fail(claim, str(exc))
                 with lock:
                     fail_cnt += 1
                 print(f"[预上传失败] B{bid:03d} -> {ssh_host}: {exc}", file=sys.stderr, flush=True)
             finally:
-                heartbeat_stop.set()
-                if heartbeat_thread is not None:
-                    heartbeat_thread.join(timeout=2)
                 with queue_lock:
                     enqueued_ids.discard(bid)
-                    node_pages[ssh_host] = max(0, node_pages[ssh_host] - max(1, book['pageCount']))
+                    node_pages[ssh_host] = max(0, node_pages[ssh_host] - max(1, book["pageCount"]))
                 q.task_done()
 
-    threads = [
-        threading.Thread(target=_worker, args=(h, ep), name=f"preup-{h}", daemon=False)
-        for h, ep in nodes
-    ]
+    threads = [threading.Thread(target=_worker, args=(h, ep), name=f"preup-{h}") for h, ep in nodes]
     try:
         for th in threads:
             th.start()

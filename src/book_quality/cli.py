@@ -8,7 +8,7 @@ from typing import Sequence
 
 from book_quality.config import PipelineConfig, QualityPolicy
 from book_quality.page_ranges import format_page_ranges
-from book_quality.pipeline import import_quality_json_to_store, run_quality_pipeline
+from book_quality.pipeline import run_quality_pipeline
 from book_quality.preview import render_problem_pages
 from book_quality.reporter import export_all_reports
 from book_quality.store import DEFAULT_DB_PATH, QualityStore
@@ -17,7 +17,7 @@ from book_quality.store import DEFAULT_DB_PATH, QualityStore
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="book-quality",
-        description="独立的 PDF 书籍质量判断流水线（发现 → 预检 → 规则标记 → SQLite 持久化 → 报告/配置导出）",
+        description="独立的 PDF 书籍质量判断流水线（发现 → 本地全页预检 → 规则标记 → SQLite 持久化 → 报告/配置导出）",
     )
     parser.add_argument(
         "--db",
@@ -28,18 +28,9 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     # 1. run
-    p_run = sub.add_parser("run", help="执行完整质量检测流水线（默认本地逐页全检，支持单本 PDF 或整个目录，增量跳过已检测文件）")
+    p_run = sub.add_parser("run", help="执行完整质量检测流水线（本地逐页全检，支持单本 PDF 或整个目录，增量跳过已检测文件）")
     p_run.add_argument("target", help="目标 PDF 文件或书籍目录路径")
-    p_run.add_argument(
-        "--mode",
-        choices=["full", "api"],
-        default="full",
-        help="检测模式：full=本地逐页全检每本书的每一页（默认）；api=调用 pd-ocr HTTP 抽样接口",
-    )
     p_run.add_argument("--workers", type=int, default=8, help="逐页全检并发进程数（默认 8）")
-    p_run.add_argument("--base-url", default="http://127.0.0.1:8000", help="pd-ocr 服务地址（仅 --mode api 使用）")
-    p_run.add_argument("--api-key", default=None, help="可选 X-API-Key")
-    p_run.add_argument("--timeout", type=float, default=300.0, help="单文件 HTTP 超时秒数")
     p_run.add_argument("--out-dir", default="output", help="Markdown 报告输出目录")
     p_run.add_argument("--profiles-json", default="scan_profiles.json", help="导出的参数配置 JSON 路径")
     p_run.add_argument("--force", action="store_true", help="忽略 SQLite 缓存，强制重新检测所有 PDF")
@@ -53,15 +44,7 @@ def _build_parser() -> argparse.ArgumentParser:
         help="对所有触发质量告警的书籍统一同时开启 useDocUnwarping 与 minPixels",
     )
 
-    # 2. import-json
-    p_imp = sub.add_parser("import-json", help="从已有的质量检测 JSON 报告导入 SQLite 并重新生成报告")
-    p_imp.add_argument("json_path", help="预检报告 JSON 文件路径")
-    p_imp.add_argument("--out-dir", default="output", help="Markdown 报告输出目录")
-    p_imp.add_argument("--profiles-json", default="scan_profiles.json", help="导出的参数配置 JSON 路径")
-    p_imp.add_argument("--min-pixels", type=int, default=602112, help="低 DPI 书籍推荐的 minPixels 值")
-    p_imp.add_argument("--force-both", action="store_true", help="所有告警书籍统一双开")
-
-    # 3. report
+    # 2. report
     p_rep = sub.add_parser("report", help="从 SQLite 重新导出质量报告与参数配置文件（不调用检测接口）")
     p_rep.add_argument("--out-dir", default="output", help="Markdown 报告输出目录")
     p_rep.add_argument("--profiles-json", default="scan_profiles.json", help="导出的参数配置 JSON 路径")
@@ -302,34 +285,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             force_both_unwarp_and_min_pixels_on_flagged=args.force_both,
         )
         cfg = PipelineConfig(
-            base_url=args.base_url,
-            api_key=args.api_key,
-            timeout=args.timeout,
             db_path=db_path,
             output_dir=Path(args.out_dir),
             profiles_json_path=Path(args.profiles_json),
             force_recheck=args.force,
-            inspection_mode="full_page" if args.mode == "full" else "api_sample",
             workers=args.workers,
             policy=policy,
         )
         stats = run_quality_pipeline(Path(args.target), cfg)
         return 0 if stats.errors == 0 else 2
-
-    if args.command == "import-json":
-        policy = QualityPolicy(
-            recommended_min_pixels=args.min_pixels,
-            force_both_unwarp_and_min_pixels_on_flagged=args.force_both,
-        )
-        cfg = PipelineConfig(
-            db_path=db_path,
-            output_dir=Path(args.out_dir),
-            profiles_json_path=Path(args.profiles_json),
-            policy=policy,
-        )
-        res = import_quality_json_to_store(Path(args.json_path), cfg)
-        print(json.dumps(res, ensure_ascii=False, indent=2))
-        return 0
 
     store = QualityStore(db_path)
     if not db_path.exists():
