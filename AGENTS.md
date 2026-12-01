@@ -21,9 +21,4 @@
 7. **暂存消费可信性**：预上传等待来源/策略指纹有效且无 input_changed 的预检，出队认领前重读快照；扫描按实际分块 minPixels 逐页加强规则核对 render fingerprint，不匹配分块走直传。回收匹配同源和本轮开始前旧代次，保护本轮后准备的新来源代次；startup/watch 后台限频重试清理。
 8. **运行数据**：`source_books/`、`output/`、`scan_state.db*`、`scan_profiles.json` 和日志仅作本地运行数据，不纳入提交。
 
-## 按需查阅
-
-- 修改 HTTP 协议、暂存 marker、节点配额、运行目录或发布恢复：先读 [`docs/architecture-and-workflow.md`](docs/architecture-and-workflow.md)。
-- 修改 CLI 行为：同步 [`docs/cli-reference.md`](docs/cli-reference.md)，保持参数帮助与文档一致。
-- 修改质检、缓存指纹、schema、租约、重扫或告警：先读并同步 [`docs/quality-and-db.md`](docs/quality-and-db.md)。
-- 核对本次实施范围和待验收项：读 [`docs/design-improvement-plan.md`](docs/design-improvement-plan.md)。
+修改 CLI 行为时同步参数帮助，并核对 [README](README.md) 中的使用示例。
