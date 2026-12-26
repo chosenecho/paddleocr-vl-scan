@@ -28,7 +28,28 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-SCHEMA_SQL = """
+# The per-output journal uses this subset without creating or migrating a book library.
+PAGE_SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS ocr_pages (
+    scope TEXT NOT NULL,
+    page INTEGER NOT NULL CHECK(page > 0),
+    state TEXT NOT NULL CHECK(state IN ('running','verified','failed')),
+    owner TEXT,
+    digest TEXT,
+    artifact BLOB,
+    PRIMARY KEY(scope, page),
+    CHECK((state = 'running') = (owner IS NOT NULL)),
+    CHECK((state = 'verified') = (artifact IS NOT NULL AND digest IS NOT NULL))
+) WITHOUT ROWID;
+"""
+
+SCHEMA_SQL = PAGE_SCHEMA_SQL + """
+CREATE TABLE IF NOT EXISTS remote_books (
+ submission TEXT PRIMARY KEY, server TEXT NOT NULL, path TEXT NOT NULL,
+ dest TEXT NOT NULL, digest TEXT NOT NULL, stamp INTEGER NOT NULL,
+ remote TEXT, state TEXT NOT NULL, done INTEGER DEFAULT 0, pages INTEGER,
+ checksum TEXT, expires REAL, error TEXT, reviews INTEGER, command TEXT
+);
 PRAGMA foreign_keys = ON;
 
 CREATE TABLE IF NOT EXISTS books (
@@ -768,118 +789,47 @@ class QualityStore:
             conn.close()
 
     def upsert_pdf_error(self, book: DiscoveredBook, error_msg: str) -> int:
-        conn = self.connect()
-        now = _now_iso()
-        try:
-            with conn:
-                conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    "SELECT id FROM books WHERE file_name = ?", (book.name,)
-                ).fetchone()
-                if existing is None:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO books (
-                            source_index, file_name, file_path, file_ext,
-                            file_size_bytes, file_size_mb, status, last_error,
-                            is_flagged, tags_json, created_at, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, 'failed', ?, 1, '["precheckError"]', ?, ?)
-                        """,
-                        (
-                            book.index,
-                            book.name,
-                            str(book.path),
-                            book.extension,
-                            book.size_bytes,
-                            book.size_mb,
-                            error_msg,
-                            now,
-                            now,
-                        ),
-                    )
-                    book_id = int(cur.lastrowid)
-                else:
-                    book_id = int(existing["id"])
-                    conn.execute(
-                        """
-                        UPDATE books SET
-                            file_path = ?, file_size_bytes = ?, file_size_mb = ?,
-                            status = CASE WHEN status = 'scanning' THEN status ELSE 'failed' END,
-                            last_error = CASE WHEN status = 'scanning' THEN last_error ELSE ? END, is_flagged = 1, updated_at = ?
-                        WHERE id = ?
-                        """,
-                        (str(book.path), book.size_bytes, book.size_mb, error_msg, now, book_id),
-                    )
-                conn.execute(
-                    """
-                    INSERT INTO scan_events (book_id, chunk_id, event_type, detail_json, created_at)
-                    VALUES (?, NULL, 'precheck_error', ?, ?)
-                    """,
-                    (book_id, json.dumps({"error": error_msg}, ensure_ascii=False), now),
-                )
-            return book_id
-        finally:
-            conn.close()
+        return self._record_unscanned(book, error_msg)
 
     def upsert_skipped_file(self, book: DiscoveredBook) -> int:
-        conn = self.connect()
+        return self._record_unscanned(book, None)
+
+    def _record_unscanned(self, book: DiscoveredBook, error: str | None) -> int:
+        """Record discovery failures without resetting an active OCR job."""
+        failed = error is not None
+        reason = None if failed else book.skip_reason or "非 PDF 文件"
         now = _now_iso()
-        reason = book.skip_reason or "非 PDF 文件"
+        conn = self.connect()
         try:
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
-                existing = conn.execute(
-                    "SELECT id FROM books WHERE file_name = ?", (book.name,)
-                ).fetchone()
-                if existing is None:
-                    cur = conn.execute(
-                        """
-                        INSERT INTO books (
-                            source_index, file_name, file_path, file_ext,
-                            file_size_bytes, file_size_mb, status, skip_reason,
-                            is_flagged, tags_json, use_doc_orientation_classify,
-                            use_doc_unwarping, visual_ocr_only,
-                            extra_ocr_payload_json, effective_ocr_payload_json, notes,
-                            created_at, updated_at
-                        ) VALUES (
-                            NULL, ?, ?, ?, ?, ?, 'skipped', ?,
-                            0, '["nonPdf"]', 0, 0, 0, '{}', '{}', ?, ?, ?
-                        )
-                        """,
-                        (
-                            book.name,
-                            str(book.path),
-                            book.extension,
-                            book.size_bytes,
-                            book.size_mb,
-                            reason,
-                            reason,
-                            now,
-                            now,
-                        ),
-                    )
-                    return int(cur.lastrowid)
-                book_id = int(existing["id"])
-                conn.execute(
-                    """
-                    UPDATE books SET
-                        file_path = ?, file_ext = ?, file_size_bytes = ?, file_size_mb = ?,
-                        status = CASE WHEN status = 'scanning' THEN status ELSE 'skipped' END,
-                        skip_reason = ?, notes = ?, updated_at = ?
-                    WHERE id = ?
-                    """,
-                    (
-                        str(book.path),
-                        book.extension,
-                        book.size_bytes,
-                        book.size_mb,
-                        reason,
-                        reason,
-                        now,
-                        book_id,
-                    ),
-                )
-                return book_id
+                conn.execute("""
+                    INSERT INTO books (
+                        source_index, file_name, file_path, file_ext, file_size_bytes, file_size_mb,
+                        status, last_error, is_flagged, tags_json, use_doc_orientation_classify,
+                        skip_reason, notes, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(file_name) DO UPDATE SET
+                        file_path = excluded.file_path, file_size_bytes = excluded.file_size_bytes,
+                        file_size_mb = excluded.file_size_mb, updated_at = excluded.updated_at,
+                        status = CASE WHEN status = 'scanning' THEN status ELSE excluded.status END,
+                        last_error = CASE WHEN status = 'scanning' OR excluded.status = 'skipped'
+                                          THEN last_error ELSE excluded.last_error END,
+                        file_ext = CASE WHEN excluded.status = 'skipped' THEN excluded.file_ext ELSE file_ext END,
+                        skip_reason = COALESCE(excluded.skip_reason, skip_reason),
+                        notes = COALESCE(excluded.notes, notes),
+                        is_flagged = MAX(is_flagged, excluded.is_flagged)
+                    """, (book.index if failed else None, book.name, str(book.path), book.extension,
+                          book.size_bytes, book.size_mb, "failed" if failed else "skipped", error,
+                          failed, '["precheckError"]' if failed else '["nonPdf"]', failed,
+                          reason, reason, now, now))
+                book_id = conn.execute("SELECT id FROM books WHERE file_name = ?", (book.name,)).fetchone()[0]
+                if failed:
+                    conn.execute("""
+                        INSERT INTO scan_events (book_id, chunk_id, event_type, detail_json, created_at)
+                        VALUES (?, NULL, 'precheck_error', ?, ?)
+                        """, (book_id, json.dumps({"error": error}, ensure_ascii=False), now))
+            return book_id
         finally:
             conn.close()
 

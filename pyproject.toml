@@ -5,8 +5,10 @@ build-backend = "uv_build"
 [project]
 name = "scan"
 version = "0.1.0"
-description = "PaddleOCR-VL-1.6 PDF scanning client and standalone book quality judgment pipeline"
+description = "PaddleOCR-VL 1.8 PDF scanning client and standalone book quality judgment pipeline"
 readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
 requires-python = ">=3.12"
 dependencies = [
     "numpy>=2.2",
@@ -15,6 +17,7 @@ dependencies = [
 ]
 
 [project.scripts]
+scan = "book_quality.command:main"
 book-quality = "book_quality.cli:main"
 
 [tool.uv.build-backend]
@@ -24,3 +27,11 @@ module-root = "src"
 [[tool.uv.index]]
 url = "https://pypi.org/simple"
 default = true
+
+[dependency-groups]
+build = [
+    "pyinstaller>=6.16,<7",
+]
+dev = [
+    "hypothesis>=6.173.2",
+]

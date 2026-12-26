@@ -1,0 +1,4 @@
+# Conservative starting point for a single 24 GB card shared with layout workers.
+gpu-memory-utilization: 0.45
+max-num-seqs: 16
+max-num-batched-tokens: 32768

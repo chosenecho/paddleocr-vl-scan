@@ -110,7 +110,12 @@ class ClientAndMergeTests(unittest.TestCase):
                             },
                         }
                     )
-                return FakeResp(200, {"result": {"layoutParsingResults": results}})
+                for idx, page in enumerate(results):
+                    page["pageIndex"] = idx
+                return FakeResp(200, {"result": {
+                    "modelIdentity": dict(pipeline="v1.8", model="PaddleOCR-VL-1.8-0.9B", backend="vllm-server", policy="test"),
+                    "pageCount": n, "layoutParsingResults": results,
+                }})
 
             zip_path = root / "part_01.zip"
             with patch.object(requests.Session, "post", new=lambda _sess, url, **kw: fake_post(url, **kw)):

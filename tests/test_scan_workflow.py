@@ -29,7 +29,7 @@ def _make_pdf(path: Path, pages: int = 2) -> None:
 
 class _MockAutoDlClient(AutoDlOcrClient):
     def __init__(self, *, first_repeat_then_pass: bool = False) -> None:
-        super().__init__(base_url="http://127.0.0.1:8080")
+        super().__init__(base_url="http://127.0.0.1:8080", model_identity=dict(pipeline="v1.8", model="PaddleOCR-VL-1.8-0.9B", backend="vllm-server", policy="test"))
         self.calls: list[dict] = []
         self.first_repeat_then_pass = first_repeat_then_pass
 

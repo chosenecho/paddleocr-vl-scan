@@ -15,13 +15,18 @@ venv/
 # Local corpus, scan outputs, staging indexes, and SQLite state
 source_books/
 output/
+*.ocr.zip
 scan_profiles.json
 *.db
 *.db-journal
 *.db-wal
 *.db-shm
 *.sqlite
+*.sqlite-wal
+*.sqlite-shm
 *.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
 .archify/
 tmp*/
 
@@ -41,3 +46,5 @@ logs/
 Thumbs.db
 .vscode/
 .idea/
+
+.hypothesis/

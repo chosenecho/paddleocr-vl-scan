@@ -1,0 +1,54 @@
+name: paddleocr-vl
+services:
+  vlm:
+    image: ccr-2vdh3abv-pub.cnc.bj.baidubce.com/paddlepaddle/paddleocr-genai-vllm-server@sha256:240e9540de04965be1ea43b563972e46e547cf410420f897e522ada8aa86c863
+    platform: linux/amd64
+    gpus: all
+    init: true
+    stop_grace_period: 150s
+    shm_size: 4gb
+    environment:
+      PADDLE_PDX_MODEL_SOURCE: bos
+      PADDLE_PDX_CACHE_HOME: /home/paddleocr/.paddlex
+    volumes:
+      - ./vllm_config.yml:/config.yml:ro
+      - vlm_cache:/home/paddleocr
+    entrypoint: ["paddleocr", "genai_server"]
+    command: ["--model_name", "PaddleOCR-VL-1.8-0.9B", "--host", "0.0.0.0", "--port", "8118", "--backend", "vllm", "--backend_config", "/config.yml"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8118/health', timeout=3)"]
+      interval: 5s
+      timeout: 5s
+      retries: 120
+      start_period: 20m
+  gateway:
+    image: ghcr.io/chosenecho/paddleocr-vl-deploy@sha256:c764ab12c1f626950d5c20102265a92bc7cd1548c7b769b708660603838791ae
+    depends_on:
+      vlm:
+        condition: service_healthy
+    platform: linux/amd64
+    gpus: all
+    init: true
+    stop_grace_period: 150s
+    shm_size: 2gb
+    environment:
+      PADDLE_PDX_MODEL_SOURCE: bos
+      PADDLE_PDX_CACHE_HOME: /home/paddleocr/.paddlex
+      OCR_STARTUP_TIMEOUT_SEC: "1500"
+      VLM_SERVER_URL: http://vlm:8118/v1
+      OCR_WORKERS: "${OCR_WORKERS:-1}"
+      VL_REC_MAX_CONCURRENCY: "${VL_REC_MAX_CONCURRENCY:-16}"
+    ports:
+      - "127.0.0.1:${OCR_API_PORT:-8080}:8080"
+    volumes:
+      - "${OCR_DATA_DIR:-./input}:${OCR_MOUNT_PATH:-/data}:ro"
+      - layout_cache:/home/paddleocr/.paddlex
+    healthcheck:
+      test: ["CMD", "python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8080/health', timeout=5)"]
+      interval: 10s
+      timeout: 6s
+      retries: 60
+      start_period: 20m
+volumes:
+  vlm_cache:
+  layout_cache:

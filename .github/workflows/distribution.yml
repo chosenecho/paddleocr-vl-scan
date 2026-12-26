@@ -1,0 +1,88 @@
+name: Build scan distribution
+on:
+  workflow_dispatch:
+  push:
+    tags: ["scan-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-2022
+            target: windows-x64
+            python: "3.12.13"
+            binary: scan.exe
+          - os: ubuntu-24.04
+            target: linux-x64
+            python: /usr/bin/python3.12
+            binary: scan
+    runs-on: ${{ matrix.os }}
+    env:
+      UV_PYTHON: ${{ matrix.python }}
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.14"
+      - name: Install locked dependencies
+        run: uv sync --locked --group build
+      - name: Regression tests
+        run: uv run --no-sync python -m unittest discover -s tests -v
+      - name: Freeze executable
+        run: uv run --no-sync python packaging/freeze.py
+      - name: Audit dependencies
+        run: uv run --no-sync python packaging/notices.py
+      - name: Exercise executable
+        run: uv run --no-sync python packaging/smoke.py dist/${{ matrix.target }}/${{ matrix.binary }}
+      - name: Package native CLI
+        run: uv run --no-sync python packaging/bundle.py ${{ matrix.target }}
+      - name: Windows portable folder
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          uv run --no-sync python packaging/freeze.py --portable
+          uv run --no-sync python packaging/smoke.py dist/windows-x64-portable/scan/scan.exe
+          uv run --no-sync python packaging/bundle.py windows-x64-portable
+      - name: Wheel, sources and CPU image
+        if: runner.os == 'Linux'
+        run: |
+          uv build --wheel
+          uv run --no-sync python packaging/bundle.py source
+          docker build -f Dockerfile -t paddleocr-vl-scan:local dist/linux-x64
+          docker run --rm --network=none paddleocr-vl-scan:local --help
+          uv run --no-sync python packaging/smoke.py --engine docker paddleocr-vl-scan:local
+          docker save -o dist/release/scan-linux-x64.docker.tar paddleocr-vl-scan:local
+      - uses: actions/upload-artifact@v4
+        with:
+          name: build-${{ matrix.target }}
+          path: dist/release/
+          if-no-files-found: error
+          retention-days: 7
+
+  verify:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          merge-multiple: true
+          path: dist/release
+      - run: python3 packaging/bundle.py checksums
+      - run: cd dist/release && sha256sum -c SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: scan-distribution
+          path: dist/release/
+          if-no-files-found: error

@@ -1,46 +1,29 @@
 # paddleocr-vl-scan
 
-Local PDF quality pre-check, semantic chunking, JPEG pre-upload, and resumable client for AutoDL `paddleocr-vl-deploy` clusters.
+## 扫描一份 PDF
 
-## Layout
-- `src/book_quality/` — offline full-page PDF inspector (`PyMuPDF` + `NumPy`), rule engine, SQLite state store (`scan_state.db`), Markdown/JSON reports, and `book-quality` CLI.
-- `splitter.py` — TOC- and layout-aware PDF chunk planner (`plan_semantic_chunks`).
-- `preupload.py` — parallel JPEG renderer + atomic `tar | ssh` uploader to AutoDL NVMe (`output/_staged/`).
-- `ocr_client.py` — `AutoDlOcrClient` (`/layout-parsing` load balancer, local RGB figure cropping, quality evaluation, `merge_chunk_results`).
-- `main.py` — batch orchestrator with manifest/SQLite resume, `--watch`, multi-node balancing, and `--pages` preview isolation.
-- `db.py` — runtime SQLite helpers, `sync_book_scan_state`, `book_quality_alerts`, and low-quality page index export.
-
-## Quick Start
+在这台已配置算力机的电脑上，用 Python 3.11 或更新版本运行 [scan.py](scan.py)。单文件，只使用标准库。
 
 ```powershell
-# 1. Sync environment
-uv sync
-
-# 2. Local full-page quality check & build scan_state.db
-uv run book-quality run ./source_books --workers 8
-
-# 3. Inspect flagged books or render preview PNGs
-uv run book-quality status
-uv run book-quality list --flagged
-uv run book-quality preview 1
-
-# 4. (Optional) Pre-render & stream JPEGs to AutoDL nodes
-uv run python preupload.py ./source_books --db scan_state.db `
-  --nodes "autodl-ocr=http://127.0.0.1:8080,autodl-ocr-2=http://127.0.0.1:8081" --watch
-
-# 5. Scan books against AutoDL cluster
-uv run python main.py ./source_books --db scan_state.db `
-  --base-url "http://127.0.0.1:8080,http://127.0.0.1:8081" `
-  --book-workers 4 --chunk-workers 4 --watch
+python scan.py "D:\书库\书名.pdf"
 ```
 
-## Notes
-- Charts (`useChartRecognition`) and seals (`useSealRecognition`) are always forced off (`FORCED_DISABLED_OPTIONS`).
-- Keep DPI/long-edge math consistent via `book_quality.config.compute_effective_dpi` (normal long edge `1500–1800 px`, enhanced `1800–2200 px`, clamped `12–6000 DPI`).
-- Do not call PyMuPDF concurrently across threads without `splitter.PYMUPDF_LOCK`.
+脚本自动连接 pc-gpu，读取当前 Windows 用户保存的凭据，上传后等待处理完成，在原件旁保存 `书名.ocr.zip`。解压后打开 `document.md`。保留同目录的图片和质量报告。同名 ZIP 已存在时停止，不会覆盖。请保持脚本运行到结束，中断后再次运行会新建任务。
 
-## Tests
+如果已有可访问的 API，可设置环境变量 `OCR_URL`（HTTPS 基址或本机回环地址）和 `OCR_TOKEN`（不含 Bearer 前缀），跳过自动 SSH 连接。脚本无需安装或启动工作台。
 
-```powershell
-.venv\Scripts\python.exe -m unittest discover -s tests -v
-```
+## 什么时候需要工作台
+
+| 需求 | 入口 | 使用条件 |
+|---|---|---|
+| 提交一份 PDF，等结果下载 | `python scan.py "书名.pdf"` | Python 3.11+，单文件，连接整书服务 |
+| 批量选书、关机后继续领取、对照原页复核 | [Windows 工作台整书模式](docs/WHOLE_BOOK.md) | 解压便携包后双击 `scan.exe`，配置家庭算力机连接 |
+| 使用传统逐页网关、预检或导出 | [工作台和命令参考](docs/WORKBENCH.md) | 使用完整客户端的 `scan web` 或 `scan run` 等命令 |
+
+`python scan.py` 和安装后得到的 `scan` 命令是两个独立入口。通过 pip 安装的 wheel 提供完整客户端命令。单文件脚本可直接从仓库或新版 ZIP 里取出使用。
+
+## 维护位置
+
+- [scan.py](scan.py) 只负责连接、提交、等待、校验下载和确认领取。接口约定以服务端仓库 `paddleocr-vl-deploy/docs/BOOK_API.md` 和线上 `/guide` 为准。
+- `src/book_quality/` 包含工作台和命令实现。源码开发需要 Python 3.12+，见 [工作台开发与验收记录](docs/DEVELOPMENT.md)。
+- `packaging/` 负责构建与分发。新增随包文件时同步检查 `packaging/bundle.py` 的清单和 [分发指南](docs/DISTRIBUTION.md)。
