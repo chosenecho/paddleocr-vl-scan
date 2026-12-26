@@ -33,11 +33,14 @@ def smoke(command, root):
             )
         return result.stdout
 
+    sample = "扫描样本.pdf"
     with pymupdf.open() as pdf:
         pdf.new_page().insert_text((70, 70), "Test CLI packaging")
-        pdf.save(root / "sample.pdf")
+        pdf.save(root / sample)
     call("web", "--help")
-    call("precheck", "run", "sample.pdf", "--workers", "1")
+    output = call("precheck", "run", sample, "--workers", "1").decode("utf-8")
+    if sample not in output:
+        raise RuntimeError("Preflight did not preserve the UTF-8 PDF name")
     assert (root / "scan_state.db").is_file()
     print("PASS: workbench launcher and offline preflight")
 
