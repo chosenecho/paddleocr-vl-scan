@@ -39,8 +39,7 @@ def collect(folder, pattern):
 
 
 def sources():
-    for name in (*ZIP_FILES, "pyproject.toml", "uv.lock", "Dockerfile", ".python-version",
-                 ".github/workflows/distribution.yml"):
+    for name in (*ZIP_FILES, "pyproject.toml", "uv.lock", "Dockerfile", ".python-version"):
         yield ROOT / name
     yield from collect(ROOT / "src/book_quality", "*.py")
     for name in ("index.html", "app.js", "style.css"):
@@ -53,7 +52,7 @@ def add(archive, file, name):
     if file.is_symlink() or not file.resolve().is_relative_to(ROOT):
         raise ValueError(f"Unexpected file: {file}")
     check(str(name), file.read_bytes())
-    info = ZipInfo.from_file(file, str(name))
+    info = ZipInfo.from_file(file, Path(name).as_posix())
     info.create_system = 3
     info.external_attr = (0o100755 if str(name) == "scan" else 0o100644) << 16
     archive.writestr(info, file.read_bytes(), compress_type=ZIP_DEFLATED, compresslevel=1)
@@ -61,37 +60,50 @@ def add(archive, file, name):
 
 def bundle(target):
     RELEASE.mkdir(parents=True, exist_ok=True)
+    path = RELEASE / f"{PREFIX}-{target}.zip"
+    with ZipFile(path, "w", ZIP_DEFLATED, compresslevel=1) as archive:
+        write_bundle(target, archive)
+    with ZipFile(path) as archive:
+        if len(set(archive.namelist())) != len(archive.namelist()) or archive.testzip():
+            raise ValueError(f"Invalid or duplicate ZIP entry in {path.name}")
+        check_zip_docs(archive)
+
+
+def write_bundle(target, archive):
     folder = DIST / target
-    with ZipFile(RELEASE / f"{PREFIX}-{target}.zip", "w", ZIP_DEFLATED, compresslevel=1) as archive:
-        if target == "source":
-            for file in sources():
-                add(archive, file, file.relative_to(ROOT))
-            wheel = DIST / f"scan-{VERSION}-py3-none-any.whl"
-            with ZipFile(wheel) as package:
-                for name in package.namelist():
-                    if name in ("book_quality/", "book_quality/ui/"):
-                        continue
-                    if not re.fullmatch(r"book_quality/[^/]+\.py|book_quality/ui/(index.html|app.js|style.css)|scan-[^/]+\.dist-info/.*", name):
-                        raise ValueError(f"Unexpected wheel member {name}")
-                    check(name, package.read(name))
-            shutil.copyfile(wheel, RELEASE / wheel.name)
-            return
-        if target == "windows-x64-portable":
-            folder /= "scan"
-            if not (folder / "scan.exe").is_file():
-                raise FileNotFoundError("Missing portable executable")
-            for file in collect(folder, "**/*"):
-                add(archive, file, file.relative_to(folder))
-        else:
-            binary = "scan" if target == "linux-x64" else "scan.exe"
-            add(archive, folder / binary, binary)
-        notices = DIST / target.removesuffix("-portable") / "notices"
-        if not (notices / "THIRD-PARTY.txt").is_file():
-            raise ValueError("Missing license inventory")
-        for file in collect(notices, "*.txt"):
-            add(archive, file, Path("notices") / file.name)
-        for name in ZIP_FILES:
-            add(archive, ROOT / name, name)
+    if target == "source":
+        for file in sources():
+            add(archive, file, file.relative_to(ROOT))
+        wheel = DIST / f"scan-{VERSION}-py3-none-any.whl"
+        with ZipFile(wheel) as package:
+            required = {f.relative_to(ROOT / "src").as_posix() for f in sources()
+                        if f.is_relative_to(ROOT / "src")}
+            if missing := required.difference(package.namelist()):
+                raise ValueError(f"Missing wheel members: {sorted(missing)}")
+            for name in package.namelist():
+                if name in ("book_quality/", "book_quality/ui/"):
+                    continue
+                if not re.fullmatch(r"book_quality/[^/]+\.py|book_quality/ui/(index.html|app.js|style.css)|scan-[^/]+\.dist-info/.*", name):
+                    raise ValueError(f"Unexpected wheel member {name}")
+                check(name, package.read(name))
+        shutil.copyfile(wheel, RELEASE / wheel.name)
+        return
+    if target == "windows-x64-portable":
+        folder /= "scan"
+        if not (folder / "scan.exe").is_file():
+            raise FileNotFoundError("Missing portable executable")
+        for file in collect(folder, "**/*"):
+            add(archive, file, file.relative_to(folder))
+    else:
+        binary = "scan" if target == "linux-x64" else "scan.exe"
+        add(archive, folder / binary, binary)
+    notices = DIST / target.removesuffix("-portable") / "notices"
+    if not (notices / "THIRD-PARTY.txt").is_file():
+        raise ValueError("Missing license inventory")
+    for file in collect(notices, "*.txt"):
+        add(archive, file, Path("notices") / file.name)
+    for name in ZIP_FILES:
+        add(archive, ROOT / name, name)
 
 
 def check_zip_docs(archive):

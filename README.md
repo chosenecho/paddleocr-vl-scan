@@ -26,3 +26,17 @@ python scan.py "D:\书库\书名.pdf"
 - [scan.py](scan.py) 只使用 Python 标准库，接口见服务端的 /guide。
 - 工作台位于 src/book_quality，使用 Python 3.12+。运行 `uv sync --locked` 后可用 `uv run scan web` 启动，`uv run scan precheck --help` 查看离线预检命令。
 - [构建与验证](docs/DISTRIBUTION.md) 说明工作台打包和源码 ZIP 的检查方式。
+
+## 提交前检查
+
+在仓库根目录运行以下命令。需要 Git、Python 3.11+ 和 uv 0.11.14，客户端还需 Node.js。首次运行需要下载 Python 3.12 和依赖。
+
+~~~shell
+python tools/check.py
+~~~
+
+检查对象是 **Git 暂存区**。请先暂存要提交的改动，包括新增文件。脚本会提示尚未暂存的已跟踪修改，不会把未跟踪文件、当前虚拟环境或旧产物复制到检查目录。只检查文件时用 `python tools/check.py --files-only`。
+
+- 快速检查覆盖 Markdown 行内相对链接和标题锚点、常见私有数据文件与明文凭据特征。它不能识别所有秘密，提交前仍需核对文件清单。
+- 完整检查在临时目录创建新虚拟环境。按 uv.lock 安装，检查工作台 JavaScript，构建并验证源码 ZIP 和 wheel，安装新 wheel 后跑测试及离线预检。单文件脚本用回环模拟服务验证下载、校验与确认顺序。
+- 分支推送、拉取请求及手动触发会在 Windows 和 Ubuntu 运行同一入口。日常检查不连接算力机，不发布产物。原生程序和容器仍由独立的分发工作流构建。
