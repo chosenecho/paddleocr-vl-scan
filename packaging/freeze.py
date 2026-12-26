@@ -21,8 +21,6 @@ with tempfile.TemporaryDirectory() as tmp:
            "--additional-hooks-dir", str(ROOT / "packaging"), "--paths", str(ROOT / "src"), "--log-level", "WARN"]
     for name in ("index.html", "app.js", "style.css"):
         cmd += ["--add-data", f"{ROOT / 'src/book_quality/ui' / name}:book_quality/ui"]
-    for name in ("compose.yml", "remote.py", "vllm_config.yml"):
-        cmd += ["--add-data", f"{ROOT / 'src/book_quality/deploy' / name}:book_quality/deploy"]
     for module in ("pymupdf.layout", "pymupdf4llm", "onnxruntime", "tkinter", "setuptools", "pytest", "hypothesis"):
         cmd += ["--exclude-module", module]
     subprocess.run(cmd + [str(ROOT / "packaging/entry.py")], cwd=tmp, check=True)

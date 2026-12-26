@@ -28,22 +28,7 @@ def connect(db_path: Path | str = DEFAULT_DB_PATH) -> sqlite3.Connection:
     return conn
 
 
-# The per-output journal uses this subset without creating or migrating a book library.
-PAGE_SCHEMA_SQL = """
-CREATE TABLE IF NOT EXISTS ocr_pages (
-    scope TEXT NOT NULL,
-    page INTEGER NOT NULL CHECK(page > 0),
-    state TEXT NOT NULL CHECK(state IN ('running','verified','failed')),
-    owner TEXT,
-    digest TEXT,
-    artifact BLOB,
-    PRIMARY KEY(scope, page),
-    CHECK((state = 'running') = (owner IS NOT NULL)),
-    CHECK((state = 'verified') = (artifact IS NOT NULL AND digest IS NOT NULL))
-) WITHOUT ROWID;
-"""
-
-SCHEMA_SQL = PAGE_SCHEMA_SQL + """
+SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS remote_books (
  submission TEXT PRIMARY KEY, server TEXT NOT NULL, path TEXT NOT NULL,
  dest TEXT NOT NULL, digest TEXT NOT NULL, stamp INTEGER NOT NULL,

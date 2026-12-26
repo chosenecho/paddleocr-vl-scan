@@ -13,7 +13,6 @@ from book_quality.pipeline import run_quality_pipeline
 from book_quality.rules import evaluate_quality_report
 from book_quality.config import PipelineConfig
 from book_quality.store import QualityStore
-from splitter import plan_semantic_chunks
 
 
 def _make_sample_pdf(path: Path, pages: int = 5) -> None:
@@ -71,19 +70,6 @@ class PdfAndQualityTests(unittest.TestCase):
             detail = store.get_book_detail("sample.pdf")
             self.assertIsNotNone(detail)
             self.assertEqual(len(detail["sampledPages"]), 4)
-
-    def test_plan_semantic_chunks_uses_toc_and_overlap(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
-            pdf = Path(td) / "toc.pdf"
-            _make_sample_pdf(pdf, pages=5)
-
-            total, plans = plan_semantic_chunks(pdf, max_pages=4, overlap=1, fast_no_raster=True)
-            self.assertEqual(total, 5)
-            self.assertEqual(len(plans), 2)
-            # Boundary snapped to TOC entry on page 3, with 1-page leading overlap on part 2
-            self.assertEqual((plans[0].start_page, plans[0].end_page), (1, 2))
-            self.assertEqual((plans[1].start_page, plans[1].end_page), (2, 5))
-            self.assertEqual(plans[1].overlap_leading_pages, 1)
 
 
 if __name__ == "__main__":

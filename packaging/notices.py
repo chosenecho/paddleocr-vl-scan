@@ -27,9 +27,9 @@ packages = {"certifi": "certifi", "charset_normalizer": "charset-normalizer", "i
 unknown = modules - sys.stdlib_module_names - packages.keys() - {"book_quality", "_sysconfigdata__x86_64-linux-gnu"}
 if unknown:
     raise SystemExit(f"Review new frozen dependencies: {unknown}")
-for resource in ("remote.py", "compose.yml", "vllm_config.yml"):
-    if f"book_quality/deploy/{resource}" not in members:
-        raise SystemExit(f"Missing deployment resource: {resource}")
+for resource in ("index.html", "app.js", "style.css"):
+    if f"book_quality/ui/{resource}" not in members:
+        raise SystemExit(f"Missing UI resource: {resource}")
 if any(n.endswith((".onnx", ".db", ".pdf", ".sqlite3", ".key")) or "layout/" in n for n in members):
     raise SystemExit("Unexpected frozen payload")
 (out / "files.txt").write_text("\n".join(sorted(members)) + "\n", encoding="utf8")

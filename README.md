@@ -18,12 +18,11 @@ python scan.py "D:\书库\书名.pdf"
 |---|---|---|
 | 提交一份 PDF，等结果下载 | `python scan.py "书名.pdf"` | Python 3.11+，单文件，连接整书服务 |
 | 批量选书、关机后继续领取、对照原页复核 | [Windows 工作台整书模式](docs/WHOLE_BOOK.md) | 解压便携包后双击 `scan.exe`，配置家庭算力机连接 |
-| 使用传统逐页网关、预检或导出 | [工作台和命令参考](docs/WORKBENCH.md) | 使用完整客户端的 `scan web` 或 `scan run` 等命令 |
 
-`python scan.py` 和安装后得到的 `scan` 命令是两个独立入口。通过 pip 安装的 wheel 提供完整客户端命令。单文件脚本可直接从仓库或新版 ZIP 里取出使用。
+工作台仅接入整书服务。没有配置授权时仍可本地预检。保留既有工作区和 remote.sqlite，重开工作台即可继续领取整书任务。
 
-## 维护位置
+## 开发与分发
 
-- [scan.py](scan.py) 只负责连接、提交、等待、校验下载和确认领取。接口约定以服务端仓库 `paddleocr-vl-deploy/docs/BOOK_API.md` 和线上 `/guide` 为准。
-- `src/book_quality/` 包含工作台和命令实现。源码开发需要 Python 3.12+，见 [工作台开发与验收记录](docs/DEVELOPMENT.md)。
-- `packaging/` 负责构建与分发。新增随包文件时同步检查 `packaging/bundle.py` 的清单和 [分发指南](docs/DISTRIBUTION.md)。
+- [scan.py](scan.py) 只使用 Python 标准库，接口见服务端的 /guide。
+- 工作台位于 src/book_quality，使用 Python 3.12+。运行 `uv sync --locked` 后可用 `uv run scan web` 启动，`uv run scan precheck --help` 查看离线预检命令。
+- [构建与验证](docs/DISTRIBUTION.md) 说明工作台打包和源码 ZIP 的检查方式。

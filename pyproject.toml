@@ -5,7 +5,7 @@ build-backend = "uv_build"
 [project]
 name = "scan"
 version = "0.1.0"
-description = "PaddleOCR-VL 1.8 PDF scanning client and standalone book quality judgment pipeline"
+description = "Book-v1 OCR workbench and offline PDF preflight"
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]
@@ -23,6 +23,7 @@ book-quality = "book_quality.cli:main"
 [tool.uv.build-backend]
 module-name = ["book_quality"]
 module-root = "src"
+wheel-exclude = ["book_quality/deploy", "book_quality/deploy/**"]
 
 [[tool.uv.index]]
 url = "https://pypi.org/simple"

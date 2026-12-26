@@ -17,7 +17,7 @@ VERSION = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf8"))["p
 PREFIX = f"scan-{VERSION}"
 ZIP_FILES = (
     "LICENSE", "README.md", "scan.py", "docs/WHOLE_BOOK.md",
-    "docs/WORKBENCH.md", "docs/DISTRIBUTION.md", "docs/DEVELOPMENT.md",
+    "docs/DISTRIBUTION.md",
 )
 FORBIDDEN = re.compile(rb"-----BEGIN (?:[A-Z]+ )?PRIVATE KEY-----|gh[pousr]_[a-zA-Z0-9]{30,}|"
                        rb"github_pat_[a-zA-Z0-9_]{40,}|(?:[A-Za-z]:[\\/]Users[\\/]|/mnt/c/Users/|/home/)[^/\\\s]+[/\\]\\?\.(?:ssh|codex)")
@@ -40,14 +40,11 @@ def collect(folder, pattern):
 
 def sources():
     for name in (*ZIP_FILES, "pyproject.toml", "uv.lock", "Dockerfile", ".python-version",
-                 ".github/workflows/distribution.yml", "main.py", "db.py",
-                 "splitter.py", "ocr_client.py", "preupload.py"):
+                 ".github/workflows/distribution.yml"):
         yield ROOT / name
     yield from collect(ROOT / "src/book_quality", "*.py")
     for name in ("index.html", "app.js", "style.css"):
         yield ROOT / "src/book_quality/ui" / name
-    for name in ("compose.yml", "remote.py", "vllm_config.yml"):
-        yield ROOT / "src/book_quality/deploy" / name
     for name in ("entry.py", "freeze.py", "hook-pymupdf.py", "notices.py", "smoke.py", "bundle.py"):
         yield ROOT / "packaging" / name
 
@@ -72,9 +69,9 @@ def bundle(target):
             wheel = DIST / f"scan-{VERSION}-py3-none-any.whl"
             with ZipFile(wheel) as package:
                 for name in package.namelist():
-                    if name in ("book_quality/", "book_quality/deploy/", "book_quality/ui/"):
+                    if name in ("book_quality/", "book_quality/ui/"):
                         continue
-                    if not re.fullmatch(r"book_quality/[^/]+\.py|book_quality/ui/(index.html|app.js|style.css)|book_quality/deploy/(compose.yml|remote.py|vllm_config.yml)|scan-[^/]+\.dist-info/.*", name):
+                    if not re.fullmatch(r"book_quality/[^/]+\.py|book_quality/ui/(index.html|app.js|style.css)|scan-[^/]+\.dist-info/.*", name):
                         raise ValueError(f"Unexpected wheel member {name}")
                     check(name, package.read(name))
             shutil.copyfile(wheel, RELEASE / wheel.name)

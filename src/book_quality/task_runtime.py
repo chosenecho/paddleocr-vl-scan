@@ -1,4 +1,4 @@
-"""One durable outbox per workspace, independent of the legacy gateway."""
+"""One durable book-v1 outbox per workspace."""
 
 from contextlib import closing
 from pathlib import Path
