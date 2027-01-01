@@ -121,7 +121,7 @@ class Queue:
             if dest.exists():
                 dest = dest.with_name(dest.name + "-" + uuid.uuid4().hex[:8])
                 self.update(k, dest=str(dest))
-            receive(self.client, data, dest)
+            receive(self.client, data, dest, source_digest=r["digest"])
             self.update(k, state="ack")
 
     def cancel(self, key):

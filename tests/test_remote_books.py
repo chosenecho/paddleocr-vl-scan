@@ -10,11 +10,13 @@ from book_quality.task_results import receive
 
 
 class Fake:
-    def __init__(self, extra=False):
+    def __init__(self, extra=False, info=None):
         stream = io.BytesIO()
         with zipfile.ZipFile(stream, "w") as z:
             z.writestr("document.md", "<!-- page 1 -->\n\n正文")
             z.writestr("quality.md", "ok")
+            if info is not None:
+                z.writestr("manifest.json", json.dumps(info))
             z.writestr(
                 "pages.json",
                 json.dumps(
@@ -24,6 +26,15 @@ class Fake:
                             images=[],
                             reviewImages=[],
                             issues=[],
+                            **(
+                                {
+                                    "reviewLevel": "ok",
+                                    "reviewReasons": [],
+                                    "assetDigests": {},
+                                }
+                                if info is not None
+                                else {}
+                            ),
                             bodyDigest=hashlib.sha256("正文".encode()).hexdigest(),
                         )
                     ]
@@ -70,6 +81,32 @@ class Remote(TestCase):
         self.q.add([self.doc], self.root)
         self.fake = Fake()
         self.q.client = self.fake
+
+    def test_book_artifact(self):
+        info = {
+            "format": "book",
+            "version": "1.1",
+            "pageCount": 1,
+            "future": True,
+            "generator": {"model": "test"},
+            "quality": {"reviewPages": 0},
+            "source": {"sha256": hashlib.sha256(b"PDF").hexdigest()},
+        }
+        for change in (
+            {"format": "other"},
+            {"version": "2.0"},
+            {"pageCount": 2},
+            {"quality": {"reviewPages": 1}},
+            {"source": {"sha256": "0" * 64}},
+        ):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                self.q.client = Fake(info=info | change)
+                self.q.sync(self.q.rows()[0])
+            self.assertFalse(Path(self.q.rows()[0]["dest"]).exists())
+        self.q.client = Fake(info=info)
+        self.q.sync(self.q.rows()[0])
+        dest = Path(self.q.rows()[0]["dest"])
+        self.assertEqual(json.loads((dest / "manifest.json").read_bytes()), info)
 
     def test_lost_upload_and_reopen(self):
         self.fake.drop = True
