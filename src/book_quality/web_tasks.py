@@ -19,6 +19,44 @@ from .store import connect
 PYMUPDF_LOCK = RLock()
 
 
+def review_reasons(row):
+    if "reviewLevel" not in row:
+        return [code for code in row["issues"] if code != "blank"]
+    if row["reviewLevel"] in ("required", "check"):
+        return row["reviewReasons"]
+    return []
+
+
+REVIEW_LABELS = {
+    "text_incomplete": "局部文字识别失败",
+    "coverage_short": "文字明显少于原文字层",
+    "repetition": "疑似重复输出",
+    "image_only": "整页仅有图片",
+    "table_cell": "单元格内容存疑",
+    "table_image": "表格仅保留原图",
+    "vertical_review": "竖排文字待核对",
+    "layout_review": "图文边界存疑",
+    "margin_review": "页边内容待核对",
+    "uncertain_background": "背景可能含浅色内容",
+    "formula_review": "公式分段待核对",
+}
+
+
+def review_notes(row):
+    notes = []
+    for reason in review_reasons(row):
+        label = REVIEW_LABELS.get(reason, reason)
+        regions = [r for r in row.get("regions", []) if reason in r.get("issues", [])]
+        for region in regions:
+            detail = f"{label} · 区域 {region['box']}"
+            if region.get("uncertainCells"):
+                detail += f" · 单元格 {region['uncertainCells']}"
+            notes.append(detail)
+        if not regions:
+            notes.append(f"{label} · 整页")
+    return notes
+
+
 def home():
     return (
         Path(
@@ -135,9 +173,9 @@ class Workspace:
                 version = item["submission"]
                 if version not in self.quality:
                     self.quality[version] = [
-                        dict(page=r["page"], issues=r["issues"])
+                        dict(page=r["page"], issues=reasons)
                         for r in read(root / "pages.json")
-                        if set(r["issues"]) - {"blank"}
+                        if (reasons := review_reasons(r))
                     ]
                 changed = item["stamp"] != path.stat().st_mtime_ns
                 book.update(
@@ -354,14 +392,16 @@ class Workspace:
                 notes = []
                 if book.get("remote"):
                     root = Path(book["output"])
-                    notes = [
-                        line.split(" · ", 2)[-1]
-                        for line in (root / "quality.md")
-                        .read_text(encoding="utf8")
-                        .splitlines()
-                        if line.startswith(f"- 第 {number} 页 · ")
-                    ]
                     row = read(root / "pages.json")[number - 1]
+                    notes = review_notes(row)
+                    if "reviewLevel" not in row:
+                        notes = [
+                            line.split(" · ", 2)[-1]
+                            for line in (root / "quality.md")
+                            .read_text(encoding="utf8")
+                            .splitlines()
+                            if line.startswith(f"- 第 {number} 页 · ")
+                        ] or notes
                     for name in row["images"] + row["reviewImages"]:
                         if not re.fullmatch(r"(images|review)/\d+-\d+\.png", name):
                             raise ValueError("无效图片")

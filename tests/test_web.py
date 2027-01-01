@@ -11,6 +11,30 @@ import requests
 from book_quality.web import Server
 
 
+class ReviewQueue(unittest.TestCase):
+    def test_structured_and_legacy_review(self):
+        from book_quality.web_tasks import review_reasons, review_notes
+
+        row = dict(issues=["blank", "sidebar_review"])
+        self.assertEqual(review_reasons(row), ["sidebar_review"])
+        row.update(reviewLevel="info", reviewReasons=[])
+        self.assertEqual(review_reasons(row), [])
+        for level in ("required", "check"):
+            row.update(
+                reviewLevel=level,
+                reviewReasons=["table_cell"],
+                regions=[
+                    dict(
+                        issues=["table_cell"], box=[1, 2, 3, 4], uncertainCells=[[2, 3]]
+                    )
+                ],
+            )
+            self.assertEqual(review_reasons(row), ["table_cell"])
+            self.assertEqual(
+                review_notes(row), ["单元格内容存疑 · 区域 [1, 2, 3, 4] · 单元格 [[2, 3]]"]
+            )
+
+
 class Web(unittest.TestCase):
     def setUp(self):
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
